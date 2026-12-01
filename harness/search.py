@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
 
 import requests
@@ -1856,6 +1858,19 @@ def parse_tavily_extract(
     }
 
 
+_SESSIONS = threading.local()
+
+
+def _session() -> requests.Session:
+    """The worker thread's session: a search reuses the open connection to its vendor, so `http_ms` holds no new TCP and
+    TLS handshake. It keeps no cookies, so each request goes out as a fresh one would."""
+    session = getattr(_SESSIONS, "session", None)
+    if session is None:
+        session = _SESSIONS.session = requests.Session()
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    return session
+
+
 def vendor_request(
     method: str,
     url: str,
@@ -1868,7 +1883,7 @@ def vendor_request(
     request = {"method": method, "url": url}
     started = time.perf_counter()
     try:
-        response = requests.request(
+        response = _session().request(
             method,
             url,
             headers=headers,
