@@ -315,8 +315,7 @@ def _run_search(
         hits = []
         error = f"{type(exc).__name__}: {exc}"
         meta = _failed_call_meta(backend, before)
-    # Vendor latency is the HTTP call alone (`http_ms`).
-    latency_ms = int(meta["http_ms"] if meta.get("http_ms") is not None else (time.perf_counter() - search_started) * 1000)
+    latency_ms = _latency_ms(meta, search_started)
     hits = fit_search_budget(hits)
     hop = SearchCall(
         query=query,
@@ -345,6 +344,11 @@ def _run_search(
         if hop.failure_class in UNSCORED_FAILURES:
             run.error = error
     conversation.append(_tool_output(call, tool_result))
+
+
+def _latency_ms(meta: dict[str, Any], started: float) -> int:
+    """Vendor latency is the HTTP call alone (`http_ms`), falling back to wall time when no HTTP call ran."""
+    return int(meta["http_ms"] if meta.get("http_ms") is not None else (time.perf_counter() - started) * 1000)
 
 
 def _budget_text(n_queries: int, counted: bool, left: int, truncated: str) -> str:
@@ -386,7 +390,7 @@ def _run_fetch(
     hop = FetchCall(
         url=str(page.get("url") or url),
         error=error,
-        latency_ms=int((time.perf_counter() - fetch_started) * 1000),
+        latency_ms=_latency_ms(meta, fetch_started),
         http_status=meta.get("http_status"),
         failure_class=classify_failure(meta, error),
         request_attempted=bool(meta.get("request")),
