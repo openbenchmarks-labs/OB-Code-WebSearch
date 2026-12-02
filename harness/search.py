@@ -7,10 +7,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import requests
 
@@ -1856,6 +1858,27 @@ def parse_tavily_extract(
     }
 
 
+_SESSIONS: dict[str, requests.Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def session_for(url: str) -> requests.Session:
+    """The kept-open session for the URL's host. Its first use opens the connection with an untimed HEAD request,
+    so a timed call pays no DNS, TCP or TLS setup."""
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(origin)
+        if session is None:
+            session = requests.Session()
+            try:
+                session.head(origin, timeout=10, allow_redirects=False)
+            except requests.RequestException:
+                pass
+            _SESSIONS[origin] = session
+    return session
+
+
 def vendor_request(
     method: str,
     url: str,
@@ -1866,9 +1889,10 @@ def vendor_request(
     params: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     request = {"method": method, "url": url}
+    session = session_for(url)
     started = time.perf_counter()
     try:
-        response = requests.request(
+        response = session.request(
             method,
             url,
             headers=headers,
