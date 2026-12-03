@@ -315,8 +315,9 @@ def answer(question: dict, setup: str, *, dry: bool, tracer=None) -> dict:
         return _canned(question, setup)
     load_environment()
     search, fetch, system = _mode(setup)
+    prompt = facts.question(question)
     run = _run(
-        facts.question(question),
+        prompt,
         ARMS[setup][0],
         search,
         fetch,
@@ -324,6 +325,7 @@ def answer(question: dict, setup: str, *, dry: bool, tracer=None) -> dict:
         make_llm_client(timeout=180, max_retries=1),
     )
     if tracer is not None:
+        tracer.input = {"system": system, "prompt": prompt}   # what the agent saw; the question row holds the key
         for turn in run.llm_turns:
             usage = {
                 "prompt_tokens": turn.prompt_tokens,
