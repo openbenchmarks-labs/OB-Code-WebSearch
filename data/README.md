@@ -4,7 +4,7 @@ This folder holds the 30-question public split used for offline verification (`s
 
 ## Public vs. held-out evaluation sets
 
-- **Public split (`questions.jsonl`):** 30 enterprise API tickets: ServiceNow 16, SAP SuccessFactors 5, Workday 4, UKG 2, Veeva Vault 2 and Genesys Cloud 1. The Hugging Face dataset [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch) still holds the version 1 file; the version 2 questions are in review there.
+- **Public split (`questions.jsonl`):** 30 enterprise API tickets: ServiceNow 16, SAP SuccessFactors 5, Workday 4, UKG 2, Veeva Vault 2 and Genesys Cloud 1. The Hugging Face dataset [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch) holds the same file as `data/eval-v2.jsonl`, its default config; the version 1 sample is its `v1` config.
 - **Held-out splits (validation and private):** They stay out of this repository so search tools and models cannot train on them; `benchmark.yaml` names each by its sha256.
 
 ## Files and schema

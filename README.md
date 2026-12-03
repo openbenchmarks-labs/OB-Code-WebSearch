@@ -23,7 +23,7 @@ The version 2 private run uses the 8 setups in [`STATUS.md`](STATUS.md): `firecr
 
 ## Dataset
 
-- **Public split:** 30 enterprise API tickets are committed in [`data/questions.jsonl`](data/questions.jsonl). The Hugging Face dataset [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch) still holds the version 1 file; the version 2 questions are in review there.
+- **Public split:** 30 enterprise API tickets are committed in [`data/questions.jsonl`](data/questions.jsonl). The Hugging Face dataset [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch) holds the same file as `data/eval-v2.jsonl`, its default config; the version 1 sample is its `v1` config.
 - **Held-out split:** The validation and private sets are kept out of this repository to prevent contamination and training on test items; `benchmark.yaml` names each by its sha256.
 
 See [`data/README.md`](data/README.md) for the full file format and field definitions.
