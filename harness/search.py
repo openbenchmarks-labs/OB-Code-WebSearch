@@ -94,6 +94,8 @@ VENDOR_FAULTS = frozenset({"vendor_server", "transport_error", "served_mode_mism
 # Errors our own machine raises before any byte reaches the vendor: a name lookup, no route, no file handles.
 LOCAL_NETWORK = ("NameResolutionError", "Failed to resolve", "nodename nor servname", "Name or service not known",
                  "No route to host", "Network is unreachable", "Too many open files")
+# Exceptions a bug in our own reply parsing raises (as `f"{type(exc).__name__}: {exc}"`), never a vendor's reply.
+OUR_PARSER_CRASHES = ("AttributeError:", "KeyError:", "TypeError:", "IndexError:")
 DEFAULT_MAX_RESULTS = 8
 DEFAULT_MAX_FETCH_CHARS = 16000
 FETCH_TIMEOUT_S = 90
@@ -2030,6 +2032,10 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
         return "vendor_server"
     if status >= 400:
         return "request_rejected"
+    # A 2xx reply our own parser crashed on is ours, asked again like any failure of ours; a reply the parser read
+    # and found empty or unusable raises RuntimeError or ValueError on purpose and stays the vendor's.
+    if error.startswith(OUR_PARSER_CRASHES):
+        return "local_error"
     return "response_processing"
 
 
