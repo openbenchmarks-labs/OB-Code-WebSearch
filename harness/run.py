@@ -2,14 +2,19 @@
 
     python -B -m harness.run --set public --setups all --dry          # canned replies, no keys, no spend
     python -B -m harness.run --set private --questions FILE --setups firecrawl,keenable_pro
-    python -B -m harness.run --set private --questions FILE --run <id>   # resume the run folder <id>
     python -B -m harness.run --set private --questions FILE --run <id> --grade-only
+
+The same command run again resumes the newest run folder of the set while its `window_hours` window is open (the
+window opens with the folder's first answer); `--new` starts another. A run stopped by the budget, the window, a price
+above its hold or a setup's failures in a row exits 2 and names what stopped it.
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row), judged/1.jsonl (the grade of every
-current answer) and board.json (judge/board.py). runs/spend.jsonl is the benchmark's spend across every run: each paid
-answer holds `answer_usd.max` of harness/config.yaml before it starts and settles at its cost, and an answer that would
-take the total past benchmark.yaml `budget_usd` is not started.
+current answer) and board.json (judge/board.py). runs/spend.jsonl is the benchmark's spend across every run: before a
+paid run its expected cost (`answer_usd.expected`) must fit `budget_usd` with what is already recorded, and `ob check
+spend` must pass where `ob` is installed; each paid answer then holds the most it can cost (the model's and the setup's
+`answer_usd.max`) before it starts and settles at its cost, and an answer that would take the total past `budget_usd`
+is not started.
 
 What benchmark.yaml sets: the held-out sets by sha256, the scoring block (repeats per set, attempts, halt_after,
 unfinished_max), the baselines, concurrency, window_hours, not_measured_max and judge_error_max.
@@ -22,6 +27,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -64,6 +70,21 @@ def read_rows(path: Path) -> list[dict]:
 def append_row(path: Path, row: dict) -> None:
     with path.open("a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def repair(path: Path) -> None:
+    """Cut a last row a crash left without its newline, so the next row starts on a line of its own."""
+    data = path.read_bytes() if path.is_file() else b""
+    if data and not data.endswith(b"\n"):
+        print(f"note: {path.name} ended in a row cut off by a crash; it is dropped (an answer is asked again)")
+        with path.open("r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)
+
+
+def process_start(pid: int) -> str:
+    """When a process started, so a hold whose process has died can be told from a live one (`ob check spend`)."""
+    done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return done.stdout.strip()
 
 
 def load_set(name: str, path: str | None) -> tuple[list[dict], str]:
@@ -110,6 +131,22 @@ def preflight_checks() -> str:
     return git("rev-parse", "HEAD")
 
 
+def spend_check(estimate: float, ledger: Ledger) -> None:
+    """Before the first paid answer: the run's expected cost fits the budget, so a run never stops part way through for
+    money, leaving some setups with fewer answers. Where `ob` is installed (the OpenBenchmarks machines) its spend
+    check, which also counts this benchmark's spend outside this repo, must pass too."""
+    spent = ledger.spent()
+    print(f"spend: ${spent:.2f} recorded + ${estimate:.2f} this run expects; budget_usd ${ledger.budget:.2f}")
+    if spent + estimate > ledger.budget:
+        raise SystemExit(f"this run expects ${estimate:.2f} and ${ledger.budget - spent:.2f} of budget_usd is left")
+    if shutil.which("ob"):
+        done = subprocess.run(["ob", "check", "spend", "--bench", BENCH["name"], "--estimate", f"{estimate:.2f}",
+                               "--repo", str(ROOT)], capture_output=True, text=True, check=False)
+        print("\n".join((done.stdout + done.stderr).strip().splitlines()[-3:]))
+        if done.returncode:
+            raise SystemExit(f"ob check spend exited {done.returncode}: the run does not start")
+
+
 class Ledger:
     """runs/spend.jsonl, shared by every run and process under an flock: a hold counts at full size until its settle."""
 
@@ -117,6 +154,7 @@ class Ledger:
         self.path, self.lock = RUNS / "spend.jsonl", RUNS / ".spend.lock"
         self.budget = float(BENCH["budget_usd"])
         self.thread = threading.Lock()
+        self.since = process_start(os.getpid())
 
     def _spent(self) -> float:
         held, settled = {}, 0.0
@@ -131,13 +169,18 @@ class Ledger:
     def _locked(self, fn):
         with self.thread, self.lock.open("a+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
+            repair(self.path)
             return fn()
+
+    def spent(self) -> float:
+        return self._locked(self._spent)
 
     def hold(self, job: str, usd: float) -> bool:
         def go():
             if self._spent() + usd > self.budget:
                 return False
-            append_row(self.path, {"kind": "hold", "job": job, "usd": usd, "pid": os.getpid(), "at": now()})
+            append_row(self.path, {"kind": "hold", "job": job, "usd": usd, "pid": os.getpid(), "since": self.since,
+                                   "at": now()})
             return True
         return self._locked(go)
 
@@ -145,7 +188,7 @@ class Ledger:
         self._locked(lambda: append_row(self.path, {"kind": "settle", "job": job, "usd": cost, "held": held, "at": now()}))
 
     def line(self) -> str:
-        return f"spent ${self._locked(self._spent):.2f} of budget_usd ${self.budget:.2f}"
+        return f"spent ${self.spent():.2f} of budget_usd ${self.budget:.2f}"
 
 
 class Run:
@@ -156,10 +199,24 @@ class Run:
         self.attempts = int(scoring.block["attempts"]) if scoring else 1
         self.halt_after = int(scoring.block["halt_after"]) if scoring else 5
         self.stopped = threading.Event()
+        self.stop_reason = ""
         self.broken: dict[str, str] = {}
         # An answer asked again in this process is no new sign the arm is down, so it does not count toward halt_after.
         self.streak: dict[str, int] = {}
         self.tried: set[tuple] = set()
+        repair(self.dir / "answers.jsonl")
+        self.tries: dict[tuple, int] = {}
+        for r in self.answers():
+            k = (r["setup"], r["question"], r["repeat"])
+            self.tries[k] = self.tries.get(k, 0) + 1
+        asked = [r["asked_at"] for r in read_rows(self.dir / "answers.jsonl")]
+        self.opened = datetime.fromisoformat(min(asked)) if asked else None
+
+    def stop(self, reason: str) -> None:
+        if not self.stopped.is_set():
+            self.stop_reason = reason
+            print(reason)
+        self.stopped.set()
 
     def repeats(self, row: dict) -> int:
         return self.scoring.repeats(self.meta["set"], row) if self.scoring else int(BENCH["repeats"])
@@ -182,31 +239,31 @@ class Run:
 
     def owed(self) -> list[tuple[str, str, int]]:
         """Never asked, or asked and ended infra_error with attempts left. Arms take turns, question by question."""
-        latest, tries = self.current(), {}
-        for r in self.answers():
-            k = (r["setup"], r["question"], r["repeat"])
-            tries[k] = tries.get(k, 0) + 1
+        latest = self.current()
         most = max(self.repeats(q) for q in self.rows.values())
         return [(arm, qid, rep) for rep in range(most) for qid, q in self.rows.items() if rep < self.repeats(q)
                 for arm in self.meta["setups"] if arm not in self.broken
                 and latest.get((arm, qid, rep), {}).get("status", "infra_error") == "infra_error"
-                and tries.get((arm, qid, rep), 0) < self.attempts]
+                and self.tries.get((arm, qid, rep), 0) < self.attempts]
 
     def window_closed(self) -> bool:
-        asked = [r["asked_at"] for r in read_rows(self.dir / "answers.jsonl")]
-        if not asked:
-            return False
-        hours = (datetime.now(UTC) - datetime.fromisoformat(min(asked))).total_seconds() / 3600
-        return hours > float(BENCH["window_hours"])
+        """The window opens with the run's first answer and closes `window_hours` later, for every resume too."""
+        with self.write:
+            self.opened = self.opened or datetime.now(UTC)
+            return (datetime.now(UTC) - self.opened).total_seconds() / 3600 > float(BENCH["window_hours"])
 
-    def ask(self, job: tuple[str, str, int], last: bool) -> dict | None:
+    def ask(self, job: tuple[str, str, int]) -> dict | None:
         arm, qid, rep = job
         if self.stopped.is_set() or arm in self.broken:
             return None
+        if self.window_closed():
+            self.stop(f"the {BENCH['window_hours']} h window of this run has ended")
+            return None
+        with self.write:
+            last = self.tries.get(job, 0) + 1 >= self.attempts
         jid, hold = f"{self.meta['id']}|{arm}|{qid}|{rep}|{uuid.uuid4().hex[:8]}", self.hold(arm)
         if self.ledger and not self.ledger.hold(jid, hold):
-            print(f"budget: the next answer would pass budget_usd; stopping ({self.ledger.line()})")
-            self.stopped.set()
+            self.stop(f"budget: the next answer would pass budget_usd ({self.ledger.line()})")
             return None
         question, asked_at = self.rows[qid], now()
         try:
@@ -224,10 +281,10 @@ class Run:
         if self.ledger:
             self.ledger.settle(jid, hold, row["cost_usd"])
             if row["cost_usd"] > hold:
-                print(f"{arm}: an answer cost ${row['cost_usd']:.2f}, above its ${hold:.2f} hold; stopping to fix the price")
-                self.stopped.set()
+                self.stop(f"{arm}: an answer cost ${row['cost_usd']:.2f}, above its ${hold:.2f} hold; fix the price")
         with self.write:
             append_row(self.dir / "answers.jsonl", row)
+            self.tries[job] = self.tries.get(job, 0) + 1
             if job not in self.tried:
                 self.tried.add(job)
                 streak = self.streak[arm] = self.streak.get(arm, 0) + 1 if row["status"] == "infra_error" else 0
@@ -244,17 +301,20 @@ class Run:
             if arm in answered or first is None:
                 continue
             jobs.remove(first)
-            row = self.ask(first, last=False)
+            row = self.ask(first)
             if row is not None and row["status"] not in ("ok", "vendor_empty"):
                 raise SystemExit(f"{arm}: its first answer ended {row['status']}: {row['error']}; fix the setup or key")
         return jobs
 
+    def expected_usd(self) -> float:
+        """What the answers still owed are expected to cost: the model's `answer_usd.expected` plus the setup's."""
+        model = float(hook.CONFIG["answer_usd"]["expected"])
+        return sum(model + float((hook.price(hook.ARMS[arm][0]).get("answer_usd") or {}).get("expected") or 0)
+                   for arm, _, _ in self.owed())
+
     def ask_all(self, concurrency: int) -> None:
         first_pass = True
         while not self.stopped.is_set():
-            if self.window_closed():
-                print(f"the {BENCH['window_hours']} h window of this run has ended")
-                break
             jobs = self.owed()
             if not jobs:
                 break
@@ -264,14 +324,12 @@ class Run:
                     break
             if first_pass and not self.dry:
                 jobs = self.preflight(jobs)
-            tries = {}
-            for r in self.answers():
-                k = (r["setup"], r["question"], r["repeat"])
-                tries[k] = tries.get(k, 0) + 1
-            last = [tries.get(j, 0) + 1 >= self.attempts for j in jobs]
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                list(pool.map(self.ask, jobs, last))
+                list(pool.map(self.ask, jobs))
             first_pass = False
+        if self.broken and not self.stop_reason:
+            self.stop_reason = "stopped after our failures in a row: " + "; ".join(
+                f"{arm} ({error})" for arm, error in self.broken.items())
         times: dict[str, list[str]] = {}
         for r in self.answers():
             t = times.setdefault(r["setup"], [r["asked_at"], r["ended"]])
@@ -344,12 +402,26 @@ def show(board: dict) -> None:
         print(f"not publishable: {line}")
 
 
+def latest_open(set_name: str, dry: bool) -> str | None:
+    """The newest run folder of this set (dry or paid) whose window has not ended, so running the same command again
+    resumes it instead of asking every answer a second time."""
+    for path in sorted(RUNS.glob(f"{set_name}-*/run.json"), reverse=True):
+        meta = json.loads(path.read_text())
+        if meta["set"] != set_name or meta["dry"] != dry:
+            continue
+        asked = [r["asked_at"] for r in read_rows(path.parent / "answers.jsonl")]
+        hours = (datetime.now(UTC) - datetime.fromisoformat(min(asked))).total_seconds() / 3600 if asked else 0
+        return meta["id"] if hours <= float(BENCH["window_hours"]) else None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--set", required=True, choices=sorted(BENCH["sets"]))
     p.add_argument("--questions", help="the held-out set file; its sha256 must equal benchmark.yaml's")
     p.add_argument("--setups", default="all", help="comma-separated setups from tools/, or all (baselines always run)")
-    p.add_argument("--run", help="resume or regrade this run folder under runs/")
+    p.add_argument("--run", help="this run folder under runs/ (default: the newest one of the set still in its window)")
+    p.add_argument("--new", action="store_true", help="start a new run folder even when one is still in its window")
     p.add_argument("--dry", action="store_true", help="canned replies: no keys, no network, no spend")
     p.add_argument("--grade-only", action="store_true", help="grade and score the run folder, ask nothing")
     p.add_argument("--concurrency", type=int, default=int(BENCH["concurrency"]))
@@ -358,19 +430,24 @@ def main(argv: list[str] | None = None) -> int:
     rows = {q[BENCH["question_id"]]: q for q in questions}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
     RUNS.mkdir(exist_ok=True)
-    if a.grade_only and not a.run:
+    run_id = a.run or (None if a.new else latest_open(a.set, a.dry))
+    if a.grade_only and not run_id:
         raise SystemExit("--grade-only needs --run <id>")
-    if a.run:
-        meta = json.loads((RUNS / a.run / "run.json").read_text())
+    if run_id:
+        meta = json.loads((RUNS / run_id / "run.json").read_text())
         if meta["set"] != a.set or meta["dry"] != a.dry:
-            raise SystemExit(f"runs/{a.run} is a {'dry ' if meta['dry'] else ''}{meta['set']} run")
+            raise SystemExit(f"runs/{run_id} is a {'dry ' if meta['dry'] else ''}{meta['set']} run")
+        if meta["set_sha256"] != set_sha:
+            raise SystemExit(f"runs/{run_id} ran another {a.set} set file (sha256 {meta['set_sha256']})")
+        print(f"resuming runs/{run_id}")
     else:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         meta = {"id": f"{a.set}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
                 "set_sha256": set_sha,
                 "repeats": int(scoring.block["sets"][a.set]) if scoring else int(BENCH["repeats"]), "setups": {}}
     run_dir = RUNS / meta["id"]
     run_dir.mkdir(exist_ok=True)
+    stopped = ""
     with (RUNS / f".{meta['id']}.lease").open("a+") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -379,18 +456,27 @@ def main(argv: list[str] | None = None) -> int:
         if not a.grade_only:
             meta["commit"] = git("rev-parse", "HEAD") if a.dry else preflight_checks()
             for arm in resolve_arms(a.setups):
-                old = meta["setups"].get(arm, {})
-                meta["setups"][arm] = {**old, "setup": hook.ARMS[arm][0], "variant": hook.ARMS[arm][1],
-                                       "baseline": arm in BENCH["baselines"], "digest": hook.digest(arm)}
+                meta["setups"].setdefault(arm, {})
+            # Every arm of the folder gets the digest of the code that asks it now, so a resume never files an answer
+            # under the digest of older code.
+            for arm, info in meta["setups"].items():
+                info |= {"setup": hook.ARMS[arm][0], "variant": hook.ARMS[arm][1],
+                         "baseline": arm in BENCH["baselines"], "digest": hook.digest(arm)}
             (run_dir / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
             run = Run(meta["id"], meta, rows, scoring, a.dry)
-            print(f"run {meta['id']}: {len(meta['setups'])} arms, {len(run.owed())} answers to ask"
-                  + ("" if a.dry else f"; {run.ledger.line()}"))
+            print(f"run {meta['id']}: {len(meta['setups'])} arms, {len(run.owed())} answers to ask")
+            if not a.dry and run.owed():
+                spend_check(run.expected_usd(), run.ledger)
             run.ask_all(a.concurrency)
+            stopped = run.stop_reason
         run = Run(meta["id"], meta, rows, scoring, a.dry)
+        left = 0 if a.grade_only else len(run.owed())
         board = run.board(run.judge())
     show(board)
     print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json")
+    if stopped and left:
+        print(f"stopped with {left} answers owed: {stopped}. Fix that, then run the same command again to resume.")
+        return 2
     return 0
 
 
