@@ -9,14 +9,14 @@ This folder holds the 30-question public split used for offline verification (`s
 
 ## Files and schema
 
-- `questions.jsonl` — One JSON object per line. The code reads the fields below. obkit also reads `kind` and `vendor` (the `split_axes` in `benchmark.yaml`), and on the held-out sets `crawler_open` (true when robots.txt opens the answer page to the nine crawler names; false rows run once, apart) and `question_group` (`first selection` or `extension`, the weighted groups). The other fields of a row (`n_changes`, `implemented`, `outfile`, `docs`, `required`, `query_forbidden`, `why_opaque`, `stripped`, `leak_excerpt_in_task_files`) are records from building the question, and nothing reads them.
+- `questions.jsonl` — One JSON object per line. The code reads the fields below. On the held-out sets the runner also reads `crawler_open` (true when robots.txt opens the answer page to the nine crawler names; false rows run once, apart) and `question_group` (`first selection` or `extension`, the weighted groups). The other fields of a row (`kind`, `n_changes`, `implemented`, `outfile`, `docs`, `required`, `query_forbidden`, `why_opaque`, `stripped`, `leak_excerpt_in_task_files`) are records from building the question, and nothing reads them.
 
 | Field | Type | Description |
 |---|---|---|
 | `task_id` | string | Unique identifier for the ticket. |
 | `set` | string | Dataset split (`public`). |
 | `vendor` | string | Target enterprise product (for example, `genesys`, `successfactors`, `workday`). |
-| `ticket` | string | The product ticket; the LLM verifier reads it. |
+| `ticket` | string | The product ticket. |
 | `prompt` | string | The full task prompt; the question the agent gets takes its ticket sentences from it. |
 | `starter_code` | string | The existing code; the question shows the request it sends today, not the code. |
 | `gold_code` | string | The reference fix: the code with the request the ticket needs. |

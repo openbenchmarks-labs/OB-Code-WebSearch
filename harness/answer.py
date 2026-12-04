@@ -1,5 +1,5 @@
-"""obkit entry points: answer one question with one setup, what the model sees, what each setup sends, and the offline
-selftest (`python -B -m harness.obkit data/questions.jsonl`)."""
+"""Answer one question with one setup, what each setup sends, each setup's digest, and the offline selftest
+(`python -B -m harness.answer data/questions.jsonl`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import json
 import os
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -32,12 +31,8 @@ CANNED_FACTS = {
     "input_tokens": 0,
     "output_tokens": 0,
 }
-PROBE_QUERY = "obkit probe: Workday Get_Workers SOAP operation"
-PROBE_URL = "https://example.com/obkit-probe"
-PROBE_HITS = [
-    {"url": f"https://example.com/{i}", "title": f"title {i}", "snippet": "snippet " * 400} for i in range(12)
-]
-PROBE_PAGE = {"url": PROBE_URL, "title": "probe", "content": "page " * 9000}
+PROBE_QUERY = "probe: Workday Get_Workers SOAP operation"
+PROBE_URL = "https://example.com/probe"
 
 
 class _Sent(Exception):
@@ -45,7 +40,7 @@ class _Sent(Exception):
 
 
 def _arms() -> dict[str, tuple[str, str]]:
-    """Each arm obkit runs, as (search backend, mode): a setup with a list of modes is one arm per mode."""
+    """Each arm a run answers with, as (search backend, mode): a setup with a list of modes is one arm per mode."""
     out = {"no_search": ("no_search", "no_search")}
     for path in sorted((HERE.parent / "tools").glob("*.yaml")):
         for name, cfg in (yaml.safe_load(path.read_text()).get("setups") or {}).items():
@@ -85,69 +80,10 @@ def _run(text: str, setup: str | None, search: bool, fetch: bool, system: str, c
     )
 
 
-class _FirstTurn:
-    """A model client that records the first request and sends nothing."""
-
-    def __init__(self):
-        self.request = None
-        self.responses = self
-
-    def create(self, **request):
-        self.request = request
-        raise _Sent
-
-
-def _shaping() -> list:
-    """The tool outputs the model would read for fixed search and fetch results, and the budget messages."""
-    run = agent.AgentRun()
-    conversation: list = []
-    search_call = {"call_id": "s", "name": "web_search", "arguments": json.dumps({"query": PROBE_QUERY})}
-    fetch_call = {"call_id": "f", "name": "web_fetch", "arguments": json.dumps({"url": PROBE_URL, "objective": ""})}
-    for left in (1, 0):
-        agent._run_search(
-            search_call,
-            run=run,
-            conversation=conversation,
-            backend=None,
-            max_searches=left,
-            max_results=CONFIG["limits"]["results_per_search"],
-            search_fn=lambda q: [dict(h) for h in PROBE_HITS],
-        )
-    for left in (1, 0):
-        agent._run_fetch(
-            fetch_call,
-            run=run,
-            conversation=conversation,
-            backend=None,
-            max_fetches=left,
-            fetch_fn=lambda u, o: dict(PROBE_PAGE),
-        )
-    return conversation
-
-
-def contract(questions: list[dict]) -> dict:
-    """What the model sees: the first request of every question in every mode, and the tool-output shaping."""
-
-    def first_turns(row: dict) -> dict:
-        text = facts.question(row)
-        out = {}
-        for mode in ("search_fetch", "search_only", "no_search"):
-            client = _FirstTurn()
-            search, fetch = mode != "no_search", mode == "search_fetch"
-            system = facts.SYSTEM if fetch else facts.SYSTEM_SEARCH_ONLY if search else facts.SYSTEM_NO_SEARCH
-            _run(text, None, search, fetch, system, client, search_fn=lambda q: [], fetch_fn=lambda u, o: {})
-            out[mode] = client.request
-        return {row["task_id"]: out}
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        turns = {k: v for part in pool.map(first_turns, questions) for k, v in part.items()}
-    return {"first_turns": turns, "shaping": _shaping()}
-
-
 def probe(setup: str) -> dict:
     """The request this arm sends for a fixed query (and a fixed fetch), recorded offline, plus its tool schema, a
     digest of the answer-path code and the versions of the packages that code imports."""
-    files = sorted(_imported(HERE / "obkit.py"))
+    files = sorted(_imported(HERE / "answer.py"))
     answer_path = {"code": _code_digest(files), "packages": _packages(files)}
     if ARMS[setup][1] == "no_search":
         return {"setup": setup, **answer_path}
@@ -164,7 +100,7 @@ def probe(setup: str) -> dict:
     backend = vendors.get_backend(ARMS[setup][0])
     with (
         mock.patch.object(vendors, "vendor_request", record),
-        mock.patch.dict(os.environ, dict.fromkeys(names, "obkit-probe")),
+        mock.patch.dict(os.environ, dict.fromkeys(names, "probe")),
     ):
         for call in (
             lambda: backend.search(PROBE_QUERY, max_results=CONFIG["limits"]["results_per_search"]),
@@ -177,6 +113,17 @@ def probe(setup: str) -> dict:
             except Exception as exc:  # noqa: BLE001
                 sent.append({"raises": f"{type(exc).__name__}: {exc}"})
     return {"tool": agent._search_tool(backend), "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
+
+
+def digest(arm: str) -> str:
+    """What an answer of this arm depends on, as one sha256: the request it sends and the answer-path code (probe),
+    the question text, system prompts and grader (judge/checks.py), the model settings and the arm's tools entry.
+    An answer row is only reused under the digest it was asked with."""
+    tools = {name: cfg for path in sorted((HERE.parent / "tools").glob("*.yaml"))
+             for name, cfg in (yaml.safe_load(path.read_text()).get("setups") or {}).items()}
+    parts = {"probe": probe(arm), "judge": _source(HERE.parent / "judge" / "checks.py"), "config": CONFIG,
+             "tools": tools.get(ARMS[arm][0])}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _code_digest(files: list[Path]) -> str:
@@ -284,7 +231,7 @@ def _canned(question: dict, setup: str) -> dict:
     return {"answer": json.dumps(call), "status": status, "error": None, "cost_usd": 0.0, "facts": CANNED_FACTS}
 
 
-def _price(setup: str) -> dict:
+def price(setup: str) -> dict:
     for path in (HERE.parent / "tools").glob("*.yaml"):
         setups = yaml.safe_load(path.read_text()).get("setups") or {}
         if setup in setups:
@@ -310,7 +257,7 @@ def make_llm_client(*, timeout: float, max_retries: int):
     return OpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
 
 
-def answer(question: dict, setup: str, *, dry: bool, tracer=None) -> dict:
+def answer(question: dict, setup: str, *, dry: bool) -> dict:
     if dry:
         return _canned(question, setup)
     load_environment()
@@ -323,29 +270,12 @@ def answer(question: dict, setup: str, *, dry: bool, tracer=None) -> dict:
         system,
         make_llm_client(timeout=180, max_retries=1),
     )
-    if tracer is not None:
-        for turn in run.llm_turns:
-            usage = {
-                "prompt_tokens": turn.prompt_tokens,
-                "completion_tokens": turn.completion_tokens,
-                "latency_ms": turn.latency_ms,
-            }
-            tracer.span("model", output={"tool_calls": turn.tool_names}, metadata=usage)
-        for call in run.searches:
-            tracer.span(
-                "web_search",
-                input={"query": call.query},
-                output={"urls": call.hit_urls},
-                metadata={"error": call.error},
-            )
-        for call in run.fetches:
-            tracer.span("web_fetch", input={"url": call.url}, metadata={"error": call.error})
     sent = [call for call in run.searches if call.request_attempted]
-    price = _price(ARMS[setup][0])
-    billed = sum(1 for call in sent if not call.error and (call.n_hits or price.get("bills_empty")))
+    pricing = price(ARMS[setup][0])
+    billed = sum(1 for call in sent if not call.error and (call.n_hits or pricing.get("bills_empty")))
     fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
     per_mtok = CONFIG["usd_per_mtok"]
-    vendor_cost = billed * float(price.get("list_usd") or 0) + fetched * float(price.get("fetch_usd") or 0)
+    vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
     llm_cost = (run.llm_prompt_tokens * per_mtok["input"] + run.llm_completion_tokens * per_mtok["output"]) / 1e6
     cost_facts = {
         "llm_cost_usd": round(llm_cost, 6),
@@ -357,9 +287,9 @@ def answer(question: dict, setup: str, *, dry: bool, tracer=None) -> dict:
         "output_tokens": run.llm_completion_tokens,
     }
     # run.error is set by a model failure or cut-off reply, or by a search failure the harness leaves unscored (search.py
-    # UNSCORED_FAILURES: ours, or an outage at the vendor); obkit asks such an answer again. The agent stops at the call
-    # that set it, and when that call failed for the vendor's own outage (VENDOR_FAULTS), obkit scores the answer's last
-    # attempt as the vendor's miss.
+    # UNSCORED_FAILURES: ours, or an outage at the vendor); the runner asks such an answer again. The agent stops at the
+    # call that set it, and when that call failed for the vendor's own outage (VENDOR_FAULTS), the runner scores the
+    # answer's last attempt as the vendor's miss.
     fault = bool(run.error) and any(
         call.error == run.error and call.failure_class in vendors.VENDOR_FAULTS for call in [*run.searches, *run.fetches])
     if run.error:
@@ -390,7 +320,8 @@ def _sent_call(request: dict) -> dict:
 
 def selftest(path: Path) -> int:
     """Offline: every question's reference fix sends a request the answer grader accepts, its starter one the grader
-    refuses (unless the row names a known issue), and every setup's backend builds."""
+    refuses (unless the row names a known issue), every planted answer of judge/cases.jsonl on these questions gets its
+    expected verdict, and every setup's backend builds."""
     rows = [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
     failed = 0
     for row in rows:
@@ -400,12 +331,19 @@ def selftest(path: Path) -> int:
             if not sent or facts.grade(accepted, _sent_call(sent[0])) != passes:
                 failed += 1
                 print(f"FAIL {row['task_id']} {which}: {'accepted' if not passes else 'refused'} or sent nothing")
+    by_id = {row["task_id"]: row for row in rows}
+    cases = [json.loads(line) for line in (HERE.parent / "judge" / "cases.jsonl").read_text().split("\n") if line.strip()]
+    cases = [c for c in cases if c["question"] in by_id]
+    wrong = [c for c in cases if facts.grade(by_id[c["question"]]["retrieval_key"]["accepted"], c["answer"]) != c["expected"]]
+    for case in wrong:
+        print(f"FAIL judge case {case['question']}: expected {case['expected']}: {case['answer']}")
     backends = sorted({backend for backend, _ in ARMS.values() if backend != "no_search"})
     for backend in backends:
         vendors.get_backend(backend)
     print(f"questions {len(rows)}: reference fixes and starters graded as expected, {failed} failed")
+    print(f"judge cases {len(cases)}: {len(wrong)} graded against their expected verdict")
     print(f"setups {len(ARMS)}: {len(backends)} search backends build")
-    return 1 if failed else 0
+    return 1 if failed or wrong else 0
 
 
 if __name__ == "__main__":

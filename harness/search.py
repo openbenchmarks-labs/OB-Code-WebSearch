@@ -81,9 +81,10 @@ UNSCORED_FAILURES = frozenset({"local_error", "local_network", "auth_configurati
                                "account_billing", "transport_error", "rate_limit", "vendor_server",
                                "served_mode_mismatch"})
 # The vendor's own failure to serve the search: a 5xx or 408, a timeout or reset with no HTTP status, or another mode
-# than the one sent. obkit scores such an answer as the vendor's miss on its last attempt; left unscored, it would drop
-# from the vendor's score the questions it fails on. A 402 is our account's credit, not the vendor's fault: three in a
-# row stop the setup (`halt_after`), and obkit refuses a board where a setup's unscored rows pass `not_measured_max`.
+# than the one sent. The runner scores such an answer as the vendor's miss on its last attempt; left unscored, it would
+# drop from the vendor's score the questions it fails on. A 402 is our account's credit, not the vendor's fault: three
+# in a row stop the setup (`halt_after`), and a board where a setup's unscored rows pass `not_measured_max` is marked
+# not publishable.
 VENDOR_FAULTS = frozenset({"vendor_server", "transport_error", "served_mode_mismatch"})
 # Errors our own machine raises before any byte reaches the vendor: a name lookup, no route, no file handles.
 LOCAL_NETWORK = ("NameResolutionError", "Failed to resolve", "nodename nor servname", "Name or service not known",

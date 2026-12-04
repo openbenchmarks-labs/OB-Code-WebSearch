@@ -13,7 +13,7 @@ Each task gives a coding agent a realistic integration ticket against an enterpr
 - **Two boards:** **Search only** and **Search & fetch** are ranked separately.
 - **Fixed protocol:** Every tool runs with the same coding model, turn limit and search budget (`harness/config.yaml`), and every setup of a run starts within one `window_hours` window (`benchmark.yaml`).
 - **Scoring:** `judge/` grades each final answer against ground truth; [`judge/README.md`](judge/README.md#what-the-answer-grader-checks) says what the answer grader in this repo checks and what it does not. The `scoring` block in [`benchmark.yaml`](benchmark.yaml) sets how a board sums the grades: on the private set, ranked questions (an answer page open to crawlers) run three times and score the share of their scored runs that pass; validation runs each question once; the original and reserve groups are weighted; questions with no open answer page run once and are reported beside the ranking; each score has a 95% confidence range, and no setup is called better than another when the ranges overlap.
-- **Failures:** an answer stopped by our own failure (the model service, our network, key, credit or rate limit) is asked again, up to three attempts, and is never scored; a board is refused when more than `not_measured_max` of a setup's planned runs went unscored. An answer stopped by the search API's own failure (a 5xx, a search that times out or is reset, or another mode than the one sent) is asked again the same way, and if it still fails on its last attempt it counts as the vendor's miss. A page that the fetch API fails to serve, for its own outage too, is shown to the model as an error, and the model goes on.
+- **Failures:** an answer stopped by our own failure (the model service, our network, key, credit or rate limit) is asked again, up to three attempts, and is never scored; a board where more than `not_measured_max` of a setup's planned runs went unscored is marked not publishable. An answer stopped by the search API's own failure (a 5xx, a search that times out or is reset, or another mode than the one sent) is asked again the same way, and if it still fails on its last attempt it counts as the vendor's miss. A page that the fetch API fails to serve, for its own outage too, is shown to the model as an error, and the model goes on.
 
 ## Tools
 
@@ -31,9 +31,9 @@ See [`data/README.md`](data/README.md) for the full file format and field defini
 ## Repository structure
 
 - [`data/`](data/README.md): 30 public benchmark questions and schema documentation.
-- [`harness/`](harness/README.md): Agent loop, search API adapters, and the obkit entry points (`harness/obkit.py`).
+- [`harness/`](harness/README.md): Agent loop, search API adapters, and the runner (`harness/run.py`).
 - [`tools/`](tools/README.md): One `<tool>.yaml` config per search API (13 tools).
-- [`judge/`](judge/README.md): The question the agent gets, the answer grader, and the LLM verifier.
+- [`judge/`](judge/README.md): The question the agent gets, the answer grader, and the board.
 - [`benchmark.yaml`](benchmark.yaml): Benchmark contract, scope, and refresh cadence.
 - [`AGENTS.md`](AGENTS.md): Entry guide for coding agents.
 
@@ -43,10 +43,10 @@ Run the offline verification check (no API keys required):
 
 ```sh
 uv venv && uv pip install -r requirements.txt
-.venv/bin/python -B -m harness.obkit data/questions.jsonl
+.venv/bin/python -B -m harness.answer data/questions.jsonl
 ```
 
-Live runs go through [obkit](AGENTS.md), which reads API keys from `.env` (copy `.env.example`) or the environment.
+Runs go through `harness/run.py` ([AGENTS.md](AGENTS.md)), which reads API keys from `.env` (copy `.env.example`) or the environment.
 
 ## Adding or updating a tool
 
