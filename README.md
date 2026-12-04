@@ -17,9 +17,9 @@ Each task gives a coding agent a realistic integration ticket against an enterpr
 
 ## Tools
 
-The version 2 private run uses the 8 setups in [`STATUS.md`](STATUS.md): `firecrawl`, `keenable_pro`, `keenable_realtime`, `nimble_standard`, `parallel_advanced_tool`, `parallel_fast_tool`, `tinyfish` and `you_highlights_core`.
+The version 2 private run uses the 9 setups in [`STATUS.md`](STATUS.md): `firecrawl`, `keenable_pro`, `keenable_realtime`, `nimble_standard`, `parallel_advanced_tool`, `parallel_fast_tool`, `perplexity_web_tool`, `tinyfish` and `you_highlights_core`. `perplexity_web_tool` is search only.
 
-[`tools/`](tools/README.md) configures 13 search tools, the six above plus `brave`, `exa`, `linkup`, `perplexity`, `serp`, `tako` and `tavily`, which version 2 does not run.
+[`tools/`](tools/README.md) configures 13 search tools, the seven above plus `brave`, `exa`, `linkup`, `serp`, `tako` and `tavily`, which version 2 does not run.
 
 ## Dataset
 
