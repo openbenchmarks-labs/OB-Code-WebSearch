@@ -1941,6 +1941,8 @@ def vendor_request(
             "http_status": None,
             "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "request": request,
+            # No connection was opened during the call, so it went out on a kept-open one.
+            "reused_connection": connect_ms() == connect_before,
         }
         error = RuntimeError(f"{type(exc).__name__}: {exc}")
         setattr(error, "vendor_meta", meta)
@@ -1974,14 +1976,21 @@ def vendor_request(
 
 def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     """Classify the observed boundary. A failure with no HTTP status is our network when our machine never reached
-    the vendor (LOCAL_NETWORK), else the vendor's transport: a timeout or a reset."""
+    the vendor (LOCAL_NETWORK) or when the vendor closed a kept-open connection as we reused it, else the vendor's
+    transport: a timeout or a reset."""
     if not error:
         return None
     if not meta.get("request"):
         return "local_error"
     status = meta.get("http_status")
     if status is None:
-        return "local_network" if any(mark in error for mark in LOCAL_NETWORK) else "transport_error"
+        if any(mark in error for mark in LOCAL_NETWORK):
+            return "local_network"
+        # A server may close an idle kept-alive connection just as we send on it; a new connection per call never
+        # meets this, so it is our pooling, not the vendor's outage.
+        if meta.get("reused_connection") and "RemoteDisconnected" in error:
+            return "local_network"
+        return "transport_error"
     if meta.get("served_mode_mismatch"):
         return "served_mode_mismatch"
     if meta.get("upstream_status") in (401, 403):
