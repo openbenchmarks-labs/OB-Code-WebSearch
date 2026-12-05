@@ -732,9 +732,12 @@ class NimbleLite(IntentTool):
         key = os.environ.get("NIMBLE_API_KEY")
         if not key:
             raise RuntimeError(f"NIMBLE_API_KEY is required for {self.name}")
+        # driver "max": "run every driver in parallel and return the first successful response" (Nimble Extract API
+        # reference); every Nimble read of the 17 Nov validation run sent it, and a run without it got HTTP 500 on 17
+        # of 70 reads.
         payload, _ = vendor_call(self, "POST", _NIMBLE_EXTRACT_URL,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json_body={"url": url, "formats": ["markdown"]}, timeout=FETCH_TIMEOUT_S)
+            json_body={"url": url, "formats": ["markdown"], "driver": "max"}, timeout=FETCH_TIMEOUT_S)
         return _nimble_extract_page(payload, url, DEFAULT_MAX_FETCH_CHARS)
 
 
@@ -2013,6 +2016,11 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     # other 403s are the key.
     if (status == 403 and meta.get("endpoint") == KEENABLE_SEARCH_URL
             and "target_blocked" in str(meta.get("error_body") or "")):
+        return "provider_http"
+    # Firecrawl refuses some sites with a 403 whose body says so ("we do not support this site"); the key that got it
+    # serves every other call, so the refusal is Firecrawl's, not our key's.
+    if (status == 403 and meta.get("endpoint") == FIRECRAWL_SCRAPE_URL
+            and "do not support this site" in str(meta.get("error_body") or "")):
         return "provider_http"
     if status in (401, 403):
         return "auth_configuration"
