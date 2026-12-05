@@ -356,7 +356,10 @@ class Run:
         return out
 
     def board(self, judged: list[dict]) -> dict:
+        """board.json: `lock` is the judged file's number at the commit the run asked from, and a scored set carries its
+        `scoring` block with each question's group and `apart` label, so a publisher can recompute every score."""
         planned = sum(self.repeats(q) for q in self.rows.values())
+        answers = self.current()
         graded: dict[str, dict[str, list[bool]]] = {arm: {} for arm in self.meta["setups"]}
         entries = {}
         for arm in self.meta["setups"]:
@@ -367,14 +370,16 @@ class Run:
             types = {t: sum(j["type"] == t for j in rows) for t in {j["type"] for j in rows}}
             every = [v for vs in graded[arm].values() for v in vs]
             unmeasured = planned - len(rows) + types.get("infra_error", 0) + types.get("judge_error", 0)
+            stamps = [(a["asked_at"], a["ended"]) for k, a in answers.items() if k[0] == arm]
             entries[arm] = {"setup": arm, "baseline": self.meta["setups"][arm]["baseline"],
                             "rows": {"passed": sum(every), "scored": len(every)}, "planned": planned,
-                            "not_measured": round(unmeasured / planned, 4), "types": types,
+                            "missing": planned - len(rows), "not_measured": round(unmeasured / planned, 4),
+                            "types": types, "verifier": {},
+                            "window": {"start": min(s for s, _ in stamps), "end": max(e for _, e in stamps)}
+                            if stamps else None,
                             "judge_errors": round(types.get("judge_error", 0) / max(len(rows), 1), 4)}
         board_of = {arm: info["variant"] for arm, info in self.meta["setups"].items()}
         baselines = {arm for arm, info in self.meta["setups"].items() if info["baseline"]}
-        sb = (self.scoring.board(self.meta["set"], self.rows, graded, board_of, baselines) if self.scoring
-              else plain_board(graded, board_of, baselines))
         ranked = [e for a, e in entries.items() if a not in baselines]
         refused = [f"{e['setup']}: {e['not_measured']:.1%} of planned answers not measured" for e in ranked
                    if e["not_measured"] > float(BENCH["not_measured_max"])]
@@ -382,10 +387,19 @@ class Run:
                     if e["judge_errors"] > float(BENCH["judge_error_max"])]
         path = self.dir / "answers.jsonl"
         board = {"run": self.meta["id"], "set": self.meta["set"], "dry": self.meta["dry"],
+                 "lock": f"1@{self.meta.get('commit', '')[:12]}", "rules": "judge/board.py", "unit": "questions",
                  "answers_sha": hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "",
-                 "scoring": self.scoring.block if self.scoring else None, "publishable": not refused and not self.dry,
-                 "refused": refused, **{k: v for k, v in sb.items() if k not in ("setups", "order")},
-                 "setups": [{**entries[a], **sb["setups"][a]} for a in sb["order"]]}
+                 "publishable": not refused and not self.dry, "refused": refused}
+        if self.scoring:
+            sb = self.scoring.board(self.meta["set"], self.rows, graded, board_of, baselines)
+            board |= {"scoring": {**self.scoring.block, "item": "share",
+                                  **{k: sb[k] for k in ("interval", "boards", "ranked_questions", "apart_questions",
+                                                        "questions")}},
+                      "first": {name: b["first"] for name, b in sb["boards"].items()}}
+        else:
+            sb = plain_board(graded, board_of, baselines)
+            board["interval"] = sb["interval"]
+        board["setups"] = [{**entries[a], **sb["setups"][a]} for a in sb["order"]]
         (self.dir / "board.json").write_text(json.dumps(board, indent=1) + "\n")
         return board
 
