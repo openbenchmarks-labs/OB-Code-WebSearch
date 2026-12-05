@@ -4,7 +4,7 @@ win: The search API with which the agent scores highest on the ranked held-out q
 obkit: 0.5.6
 sets:
   public: {path: data/questions.jsonl}
-  validation: {sha256: c63a0c94e2fbefb34666c64d14478a9479f7a602a0c2db9ca4341c4923d3562e}
+  validation: {sha256: 748ee295c8b74b53dab5bd2be2bd60f41804110fc136031a71c8855b9baadc91}
   private: {sha256: d5a760b4c67fefc464bf2413da0256aec3a38313f1bba427ad0373f277cb4b4e}
 question_id: task_id
 split_axes: [vendor, kind]
