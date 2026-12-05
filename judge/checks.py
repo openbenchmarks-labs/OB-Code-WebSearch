@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote, unquote_plus
 
 
 DRIVER = r'''
@@ -264,7 +265,8 @@ def _answer_keys(inside: str) -> str:
 
 
 def _key_value(value: str) -> str:
-    value = re.sub(r"^(datetime|guid)(?=')", '', value.strip(), flags=re.I).strip('\'"')
+    value = unquote(value.strip())
+    value = re.sub(r"^(datetime|guid)(?=')", '', value, flags=re.I).strip('\'"')
     value = re.sub(r'^(\d+)[lL]$', r'\1', value)
     return '{}' if not value or '{' in value else value.lower()
 
@@ -341,8 +343,9 @@ def _norm(name: str) -> str:
 
 def _entries(call: dict) -> list[str]:
     """The call's fields and the parameters in its path's query string."""
-    path = str(call.get('path') or '')
-    return [str(f) for f in call.get('fields') or []] + (path.split('?', 1)[1].split('&') if '?' in path else [])
+    path = str(call.get('path') or '').split('#', 1)[0]
+    query = [unquote_plus(p) for p in path.split('?', 1)[1].split('&')] if '?' in path else []
+    return [str(f) for f in call.get('fields') or []] + query
 
 
 _PAIR = re.compile(r'(["\']?)([\w$@.\[\]/-]+)\1\s*([=:])\s*')
