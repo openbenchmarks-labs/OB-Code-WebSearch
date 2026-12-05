@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import os
 import re
@@ -116,13 +117,15 @@ def probe(setup: str) -> dict:
 
 
 def digest(arm: str) -> str:
-    """What an answer of this arm depends on, as one sha256: the request it sends and the answer-path code (probe),
-    the question text, system prompts and grader (judge/checks.py), the model settings and the arm's tools entry.
-    An answer row is only reused under the digest it was asked with."""
-    tools = {name: cfg for path in sorted((HERE.parent / "tools").glob("*.yaml"))
-             for name, cfg in (yaml.safe_load(path.read_text()).get("setups") or {}).items()}
-    parts = {"probe": probe(arm), "judge": _source(HERE.parent / "judge" / "checks.py"), "config": CONFIG,
-             "tools": tools.get(ARMS[arm][0])}
+    """What an answer of this arm depends on, as one sha256, as obkit's setup digest was: the request it sends and the
+    answer-path code (probe), its mode, the model settings, and what the model is shown (system prompts, answer
+    schema and the code that writes the question). Prices and the grader are left out: a price fix or a grader fix
+    never makes an answer be asked again (a grader fix regrades with `--grade-only`)."""
+    shown = {"prompts": [facts.SYSTEM, facts.SYSTEM_SEARCH_ONLY, facts.SYSTEM_NO_SEARCH], "schema": facts.ANSWER_SCHEMA,
+             "question": [inspect.getsource(f) for f in (facts.question, facts.ticket_text, facts.recorded)],
+             "vendors": [facts.VENDORS, facts.UKG_HCM_DOCS]}
+    parts = {"probe": probe(arm), "mode": ARMS[arm][1],
+             "model": {k: CONFIG[k] for k in ("model", "effort", "limits")}, "shown": shown}
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
 

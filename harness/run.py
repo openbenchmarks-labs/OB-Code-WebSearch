@@ -287,7 +287,10 @@ class Run:
             self.tries[job] = self.tries.get(job, 0) + 1
             if job not in self.tried:
                 self.tried.add(job)
-                streak = self.streak[arm] = self.streak.get(arm, 0) + 1 if row["status"] == "infra_error" else 0
+                # Only our own failures stop a setup: a vendor's outage is asked again and, on the last attempt, is its
+                # miss, whether it comes in a burst or scattered.
+                ours = row["status"] == "infra_error" and not row.get("vendor_fault")
+                streak = self.streak[arm] = self.streak.get(arm, 0) + 1 if ours else 0
                 if streak >= self.halt_after and arm not in self.broken:
                     self.broken[arm] = row["error"]
                     print(f"  {arm}: {streak} of our failures in a row, so it is asked nothing more: {row['error']}")
