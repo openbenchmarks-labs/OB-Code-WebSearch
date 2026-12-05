@@ -1,19 +1,17 @@
 name: OB-Code-Websearch
 serves: Teams choosing a web search API as the search step of a coding agent that writes code against enterprise product APIs (Workday, SAP, UKG, Veeva, Genesys, ServiceNow).
 win: The search API with which the agent scores highest on the ranked held-out questions with a request the ground truth accepts (each question scores the share of its scored runs that pass, three runs on the private set; the original group weighs 70% and the reserve group 30%), under the same model, budget, and day; no setup is called better than another when their 95% ranges overlap.
-obkit: 0.5.6
 sets:
   public: {path: data/questions.jsonl}
-  validation: {sha256: 8b18cc4eea7cb6869bc472f592fa733194bbdcbbdbfb451e84fe25e41b5278a5}
+  validation: {sha256: 748ee295c8b74b53dab5bd2be2bd60f41804110fc136031a71c8855b9baadc91}
   private: {sha256: d5a760b4c67fefc464bf2413da0256aec3a38313f1bba427ad0373f277cb4b4e}
 question_id: task_id
-split_axes: [vendor, kind]
-split_gap_max: 0.1
 ranked_set: private
 modes: [search_only, search_and_fetch]
 baselines: [no_search]
 window_hours: 24
 # About 15 answers ran at once in the 17 Nov validation run (14 arms in 3 hours) without model or vendor rate limits.
+# budget_usd caps the spend harness/run.py records in runs/spend.jsonl, across every run; 0 refuses a paid run.
 concurrency: 16
 repeats: 3
 budget_usd: 0
@@ -26,18 +24,9 @@ judge_error_max: 0.05
 # 380 x 141/316 = 169.56, so 0.6974 and 0.3026 (shown rounded as 70% and 30%).
 scoring:
   sets: {validation: 1, private: 3}
-  item: share
   apart: {field: crawler_open, equals: false, repeats: 1}
   groups: {field: question_group, weights: {first selection: 0.6974, extension: 0.3026}}
   bootstrap: {draws: 10000, seed: 20261117}
   attempts: 3
   unfinished_max: 4
   halt_after: 3
-hooks:
-  selftest: python -B -m harness.obkit data/questions.jsonl
-  answer: harness.obkit:answer
-  contract: harness.obkit:contract
-  probe: harness.obkit:probe
-  grade: judge.obkit:grade
-  verify: judge.obkit:verify
-  key_check: judge.obkit:key_check

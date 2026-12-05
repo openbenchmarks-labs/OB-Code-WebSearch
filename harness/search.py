@@ -7,12 +7,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 _NIMBLE_SEARCH_URL = "https://sdk.nimbleway.com/v2/search"
 _NIMBLE_EXTRACT_URL = "https://sdk.nimbleway.com/v2/extract"
@@ -82,13 +88,16 @@ UNSCORED_FAILURES = frozenset({"local_error", "local_network", "auth_configurati
                                "account_billing", "transport_error", "rate_limit", "vendor_server",
                                "served_mode_mismatch"})
 # The vendor's own failure to serve the search: a 5xx or 408, a timeout or reset with no HTTP status, or another mode
-# than the one sent. obkit scores such an answer as the vendor's miss on its last attempt; left unscored, it would drop
-# from the vendor's score the questions it fails on. A 402 is our account's credit, not the vendor's fault: three in a
-# row stop the setup (`halt_after`), and obkit refuses a board where a setup's unscored rows pass `not_measured_max`.
+# than the one sent. The runner scores such an answer as the vendor's miss on its last attempt; left unscored, it would
+# drop from the vendor's score the questions it fails on. A 402 is our account's credit, not the vendor's fault: three
+# in a row stop the setup (`halt_after`), and a board where a setup's unscored rows pass `not_measured_max` is marked
+# not publishable.
 VENDOR_FAULTS = frozenset({"vendor_server", "transport_error", "served_mode_mismatch"})
 # Errors our own machine raises before any byte reaches the vendor: a name lookup, no route, no file handles.
 LOCAL_NETWORK = ("NameResolutionError", "Failed to resolve", "nodename nor servname", "Name or service not known",
                  "No route to host", "Network is unreachable", "Too many open files")
+# Exceptions a bug in our own reply parsing raises (as `f"{type(exc).__name__}: {exc}"`), never a vendor's reply.
+OUR_PARSER_CRASHES = ("AttributeError:", "KeyError:", "TypeError:", "IndexError:")
 DEFAULT_MAX_RESULTS = 8
 DEFAULT_MAX_FETCH_CHARS = 16000
 FETCH_TIMEOUT_S = 90
@@ -725,9 +734,12 @@ class NimbleLite(IntentTool):
         key = os.environ.get("NIMBLE_API_KEY")
         if not key:
             raise RuntimeError(f"NIMBLE_API_KEY is required for {self.name}")
+        # driver "max": "run every driver in parallel and return the first successful response" (Nimble Extract API
+        # reference); every Nimble read of the 17 Nov validation run sent it, and a run without it got HTTP 500 on 17
+        # of 70 reads.
         payload, _ = vendor_call(self, "POST", _NIMBLE_EXTRACT_URL,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json_body={"url": url, "formats": ["markdown"]}, timeout=FETCH_TIMEOUT_S)
+            json_body={"url": url, "formats": ["markdown"], "driver": "max"}, timeout=FETCH_TIMEOUT_S)
         return _nimble_extract_page(payload, url, DEFAULT_MAX_FETCH_CHARS)
 
 
@@ -1915,6 +1927,60 @@ def parse_tavily_extract(
     }
 
 
+_SESSIONS: dict[str, requests.Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+_CONNECT = threading.local()
+
+
+def connect_ms() -> float:
+    """Milliseconds this thread has spent opening connections (DNS, TCP and TLS) so far. A timer subtracts the
+    change over the call it times, so no latency includes our connection setup, whichever call opens one."""
+    return getattr(_CONNECT, "ms", 0.0)
+
+
+def _timed(connection_cls: type) -> type:
+    class TimedConnection(connection_cls):
+        def connect(self) -> None:
+            started = time.perf_counter()
+            try:
+                super().connect()
+            finally:
+                _CONNECT.ms = connect_ms() + (time.perf_counter() - started) * 1000
+
+    return TimedConnection
+
+
+class _HTTPPool(HTTPConnectionPool):
+    ConnectionCls = _timed(HTTPConnection)
+
+
+class _HTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _timed(HTTPSConnection)
+
+
+class _TimedAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"http": _HTTPPool, "https": _HTTPSPool}
+
+
+def session_for(url: str) -> requests.Session:
+    """The kept-open session for the URL's host, so calls reuse its connections. It keeps no cookies, so no call
+    carries what an earlier reply set (a load balancer's stickiness cookie would pin later calls to one server)."""
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(origin)
+        if session is None:
+            session = requests.Session()
+            session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+            adapter = _TimedAdapter()
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            _SESSIONS[origin] = session
+    return session
+
+
 def vendor_request(
     method: str,
     url: str,
@@ -1925,9 +1991,11 @@ def vendor_request(
     params: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     request = {"method": method, "url": url}
+    session = session_for(url)
+    connect_before = connect_ms()
     started = time.perf_counter()
     try:
-        response = requests.request(
+        response = session.request(
             method,
             url,
             headers=headers,
@@ -1936,11 +2004,17 @@ def vendor_request(
             timeout=timeout,
         )
     except Exception as exc:  # noqa: BLE001
+        reused = connect_ms() == connect_before
         meta = {
             "endpoint": url,
             "http_status": None,
-            "http_ms": int((time.perf_counter() - started) * 1000),
+            "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "request": request,
+            # No connection was opened during the call, so it went out on a kept-open one; a connection error there
+            # (not a timeout) is that connection dropping under us, which a new connection per call never meets.
+            "reused_connection": reused,
+            "connection_dropped": reused and isinstance(exc, requests.ConnectionError)
+            and not isinstance(exc, requests.Timeout),
         }
         error = RuntimeError(f"{type(exc).__name__}: {exc}")
         setattr(error, "vendor_meta", meta)
@@ -1954,7 +2028,7 @@ def vendor_request(
     meta: dict[str, Any] = {
         "endpoint": url,
         "http_status": response.status_code,
-        "http_ms": int((time.perf_counter() - started) * 1000),
+        "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
         "request": request,
         "response": {"headers": dict(response.headers)},
     }
@@ -1974,14 +2048,19 @@ def vendor_request(
 
 def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     """Classify the observed boundary. A failure with no HTTP status is our network when our machine never reached
-    the vendor (LOCAL_NETWORK), else the vendor's transport: a timeout or a reset."""
+    the vendor (LOCAL_NETWORK) or when the vendor closed a kept-open connection as we reused it, else the vendor's
+    transport: a timeout or a reset."""
     if not error:
         return None
     if not meta.get("request"):
         return "local_error"
     status = meta.get("http_status")
     if status is None:
-        return "local_network" if any(mark in error for mark in LOCAL_NETWORK) else "transport_error"
+        if any(mark in error for mark in LOCAL_NETWORK):
+            return "local_network"
+        if meta.get("connection_dropped"):
+            return "local_network"
+        return "transport_error"
     if meta.get("served_mode_mismatch"):
         return "served_mode_mismatch"
     if meta.get("upstream_status") in (401, 403):
@@ -2001,6 +2080,11 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     # other 403s are the key.
     if (status == 403 and meta.get("endpoint") == KEENABLE_SEARCH_URL
             and "target_blocked" in str(meta.get("error_body") or "")):
+        return "provider_http"
+    # Firecrawl refuses some sites with a 403 whose body says so ("we do not support this site"); the key that got it
+    # serves every other call, so the refusal is Firecrawl's, not our key's.
+    if (status == 403 and meta.get("endpoint") == FIRECRAWL_SCRAPE_URL
+            and "do not support this site" in str(meta.get("error_body") or "")):
         return "provider_http"
     # String documents a search 403 as "The search engine refused the request. Retrying later may succeed."
     # (docs.usestring.ai/api-reference/search, Status codes); a bad key is its 401.
@@ -2024,6 +2108,10 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
         return "vendor_server"
     if status >= 400:
         return "request_rejected"
+    # A 2xx reply our own parser crashed on is ours, asked again like any failure of ours; a reply the parser read
+    # and found empty or unusable raises RuntimeError or ValueError on purpose and stays the vendor's.
+    if error.startswith(OUR_PARSER_CRASHES):
+        return "local_error"
     return "response_processing"
 
 
