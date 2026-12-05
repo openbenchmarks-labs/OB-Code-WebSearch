@@ -3,7 +3,7 @@ serves: Teams choosing a web search API as the search step of a coding agent tha
 win: The search API with which the agent scores highest on the ranked held-out questions with a request the ground truth accepts (each question scores the share of its scored runs that pass, three runs on the private set; the original group weighs 70% and the reserve group 30%), under the same model, budget, and day; no setup is called better than another when their 95% ranges overlap.
 sets:
   public: {path: data/questions.jsonl}
-  validation: {sha256: 8b18cc4eea7cb6869bc472f592fa733194bbdcbbdbfb451e84fe25e41b5278a5}
+  validation: {sha256: c63a0c94e2fbefb34666c64d14478a9479f7a602a0c2db9ca4341c4923d3562e}
   private: {sha256: d5a760b4c67fefc464bf2413da0256aec3a38313f1bba427ad0373f277cb4b4e}
 question_id: task_id
 ranked_set: private
