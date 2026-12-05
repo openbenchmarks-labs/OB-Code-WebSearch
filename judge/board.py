@@ -11,16 +11,19 @@ setup finished; a setup with more than `unfinished_max` unfinished questions is 
 finished questions and not ranked. No setup is called better than another when their ranges overlap: tied setups share
 a rank, and a board names a first only when one setup's range lies above every other's.
 
-A set the block does not name (the public set) gets the plain board: pass rate over graded runs, Wilson interval.
+A set the block does not name (the public set) gets the plain board obkit published: a question passes when most of
+its runs pass, a pass rate over questions with a Wilson interval, and tiers by an exact sign test against each tier's
+leader (`plain_board`).
 """
 
 from __future__ import annotations
 
 import random
-from math import sqrt
+from math import comb, sqrt
 from statistics import fmean
 
 Z95 = 1.959963984540054
+ALPHA = 0.05
 
 
 def wilson(passed: int, n: int) -> list[float]:
@@ -143,24 +146,39 @@ class Scoring:
         }
 
 
+def sign_test(a: dict[str, bool], b: dict[str, bool]) -> dict:
+    """Exact two-sided sign test on the questions both setups were scored on; questions they agree on count for neither."""
+    shared = a.keys() & b.keys()
+    only_a = sum(1 for k in shared if a[k] and not b[k])
+    only_b = sum(1 for k in shared if b[k] and not a[k])
+    n = only_a + only_b
+    p = 1.0 if n == 0 else min(1.0, 2 * sum(comb(n, i) for i in range(min(only_a, only_b) + 1)) / 2**n)
+    return {"pairs": len(shared), "only_this": only_a, "only_other": only_b, "p": round(p, 6)}
+
+
 def plain_board(graded: dict[str, dict[str, list[bool]]], board_of: dict[str, str], baselines: set[str]) -> dict:
-    """The public set's board: each setup's pass rate over its graded runs with a Wilson interval, ranked per board;
-    setups whose intervals overlap share a rank."""
+    """The public set's board, as obkit published it: a question passes when most of its runs pass; each setup's pass
+    rate over its questions with a Wilson interval; setups in one list, best rate first, then the higher Wilson low,
+    then the name. A setup starts a new tier when the leader of the tier above passes significantly more of the same
+    questions (exact sign test, p < 0.05)."""
+    items = {s: {q: 2 * sum(vs) > len(vs) for q, vs in by_q.items()} for s, by_q in graded.items()}
     out = {}
-    for setup, by_q in graded.items():
-        runs = [v for vs in by_q.values() for v in vs]
-        rate = round(sum(runs) / len(runs), 4) if runs else None
+    for setup, by_q in items.items():
+        passed, n = sum(by_q.values()), len(by_q)
+        rate = round(passed / n, 4) if n else None
         out[setup] = {"board": None if setup in baselines else board_of[setup], "ranked": setup not in baselines,
-                      "questions": len(by_q), "score": rate, "interval": wilson(sum(runs), len(runs)), "above": []}
-    order = []
-    for name in sorted({board_of[s] for s in graded if s not in baselines}):
-        ranked = sorted((s for s in graded if s not in baselines and board_of[s] == name),
-                        key=lambda s: (-(out[s]["score"] or 0), s))
-        for setup in ranked:
-            lo, hi = out[setup]["interval"]
-            out[setup]["above"] = [o for o in ranked if out[o]["interval"][1] < lo]
-            out[setup]["rank"] = 1 + sum(out[o]["interval"][0] > hi for o in ranked)
-        order += ranked
-    for setup in graded:
-        out[setup].setdefault("rank", None)
-    return {"setups": out, "order": order + sorted(baselines & set(graded)), "interval": "wilson"}
+                      "questions": n, "passed": passed, "scored": n, "rate": rate, "wilson": wilson(passed, n),
+                      "score": rate, "interval": wilson(passed, n), "above": []}
+    order = sorted(out, key=lambda s: (1, 0.0, 0.0, s) if out[s]["rate"] is None
+                   else (0, -out[s]["rate"], -out[s]["wilson"][0], s))
+    leader, tier = (order[0] if order else None), 1
+    for i, setup in enumerate(order):
+        if setup != leader:
+            test = sign_test(items[leader], items[setup])
+            if test["p"] < ALPHA and test["only_this"] > test["only_other"]:
+                tier, leader = tier + 1, setup
+        out[setup] |= {"rank": i + 1, "tier": tier}
+        if i + 1 < len(order):
+            out[setup]["vs_next"] = {"setup": order[i + 1], **sign_test(items[setup], items[order[i + 1]])}
+    ranked = [s for s in order if s not in baselines]
+    return {"setups": out, "order": order, "interval": "wilson", "first": ranked[0] if ranked else None}

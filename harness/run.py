@@ -398,7 +398,7 @@ class Run:
                       "first": {name: b["first"] for name, b in sb["boards"].items()}}
         else:
             sb = plain_board(graded, board_of, baselines)
-            board["interval"] = sb["interval"]
+            board |= {"interval": sb["interval"], "first": sb["first"]}
         board["setups"] = [{**entries[a], **sb["setups"][a]} for a in sb["order"]]
         (self.dir / "board.json").write_text(json.dumps(board, indent=1) + "\n")
         return board

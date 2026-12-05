@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -1905,13 +1906,15 @@ class _TimedAdapter(HTTPAdapter):
 
 
 def session_for(url: str) -> requests.Session:
-    """The kept-open session for the URL's host, so calls reuse its connections."""
+    """The kept-open session for the URL's host, so calls reuse its connections. It keeps no cookies, so no call
+    carries what an earlier reply set (a load balancer's stickiness cookie would pin later calls to one server)."""
     parts = urlsplit(url)
     origin = f"{parts.scheme}://{parts.netloc}"
     with _SESSIONS_LOCK:
         session = _SESSIONS.get(origin)
         if session is None:
             session = requests.Session()
+            session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
             adapter = _TimedAdapter()
             session.mount("http://", adapter)
             session.mount("https://", adapter)
@@ -1942,13 +1945,17 @@ def vendor_request(
             timeout=timeout,
         )
     except Exception as exc:  # noqa: BLE001
+        reused = connect_ms() == connect_before
         meta = {
             "endpoint": url,
             "http_status": None,
             "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "request": request,
-            # No connection was opened during the call, so it went out on a kept-open one.
-            "reused_connection": connect_ms() == connect_before,
+            # No connection was opened during the call, so it went out on a kept-open one; a connection error there
+            # (not a timeout) is that connection dropping under us, which a new connection per call never meets.
+            "reused_connection": reused,
+            "connection_dropped": reused and isinstance(exc, requests.ConnectionError)
+            and not isinstance(exc, requests.Timeout),
         }
         error = RuntimeError(f"{type(exc).__name__}: {exc}")
         setattr(error, "vendor_meta", meta)
@@ -1992,9 +1999,7 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     if status is None:
         if any(mark in error for mark in LOCAL_NETWORK):
             return "local_network"
-        # A server may close an idle kept-alive connection just as we send on it; a new connection per call never
-        # meets this, so it is our pooling, not the vendor's outage.
-        if meta.get("reused_connection") and "RemoteDisconnected" in error:
+        if meta.get("connection_dropped"):
             return "local_network"
         return "transport_error"
     if meta.get("served_mode_mismatch"):
