@@ -3,10 +3,15 @@
     python -B -m harness.run --set public --setups all --dry          # canned replies, no keys, no spend
     python -B -m harness.run --set private --questions FILE --setups firecrawl,keenable_pro
     python -B -m harness.run --set private --questions FILE --run <id> --grade-only
+    python -B -m harness.run --set validation --questions FILE --setups firecrawl,keenable_pro --latency 150
 
 The same command run again resumes the newest run folder of the set while its `window_hours` window is open (the
 window opens with the folder's first answer); `--new` starts another. A run stopped by the budget, the window, a price
 above its hold or a setup's failures in a row exits 2 and names what stopped it.
+
+`--latency N` is a times-only run: N questions drawn from the set by a seed of the set's sha256 and N, each setup asked
+one question at a time with the setups side by side, no baselines, and a board marked not publishable, because the
+scores of a sample are not the set's.
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row), judged/1.jsonl (the grade of every
@@ -27,6 +32,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -327,8 +333,15 @@ class Run:
                     break
             if first_pass and not self.dry:
                 jobs = self.preflight(jobs)
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                list(pool.map(self.ask, jobs))
+            if self.meta.get("latency"):
+                by_arm: dict[str, list] = {}
+                for job in jobs:
+                    by_arm.setdefault(job[0], []).append(job)
+                with ThreadPoolExecutor(max_workers=len(by_arm)) as pool:
+                    list(pool.map(lambda arm_jobs: [self.ask(job) for job in arm_jobs], by_arm.values()))
+            else:
+                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    list(pool.map(self.ask, jobs))
             first_pass = False
         if self.broken and not self.stop_reason:
             self.stop_reason = "stopped after our failures in a row: " + "; ".join(
@@ -388,6 +401,8 @@ class Run:
                    if e["not_measured"] > float(BENCH["not_measured_max"])]
         refused += [f"{e['setup']}: {e['judge_errors']:.1%} judge errors" for e in ranked
                     if e["judge_errors"] > float(BENCH["judge_error_max"])]
+        if self.meta.get("latency"):
+            refused.append(f"times only: {self.meta['latency']} sampled questions, so its scores are not the set's")
         path = self.dir / "answers.jsonl"
         board = {"run": self.meta["id"], "set": self.meta["set"], "dry": self.meta["dry"],
                  "lock": f"1@{self.meta.get('commit', '')[:12]}", "rules": "judge/board.py", "unit": "questions",
@@ -442,9 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry", action="store_true", help="canned replies: no keys, no network, no spend")
     p.add_argument("--grade-only", action="store_true", help="grade and score the run folder, ask nothing")
     p.add_argument("--concurrency", type=int, default=int(BENCH["concurrency"]))
+    p.add_argument("--latency", type=int, metavar="N", help="times only: N sampled questions, each setup one at a time")
     a = p.parse_args(argv)
     questions, set_sha = load_set(a.set, a.questions)
     rows = {q[BENCH["question_id"]]: q for q in questions}
+    if a.latency:
+        drawn = random.Random(f"{set_sha}:{a.latency}").sample(sorted(rows), a.latency)
+        rows = {qid: rows[qid] for qid in sorted(drawn)}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
     RUNS.mkdir(exist_ok=True)
     run_id = a.run or (None if a.new else latest_open(a.set, a.dry))
@@ -456,11 +475,14 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"runs/{run_id} is a {'dry ' if meta['dry'] else ''}{meta['set']} run")
         if meta["set_sha256"] != set_sha:
             raise SystemExit(f"runs/{run_id} ran another {a.set} set file (sha256 {meta['set_sha256']})")
+        if meta.get("latency") != a.latency:
+            raise SystemExit(f"runs/{run_id} was run with --latency {meta.get('latency')}")
         print(f"resuming runs/{run_id}")
     else:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        meta = {"id": f"{a.set}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
-                "set_sha256": set_sha,
+        kind = f"{a.set}-latency" if a.latency else a.set
+        meta = {"id": f"{kind}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
+                "set_sha256": set_sha, "latency": a.latency,
                 "repeats": int(scoring.block["sets"][a.set]) if scoring else int(BENCH["repeats"]), "setups": {}}
     run_dir = RUNS / meta["id"]
     run_dir.mkdir(exist_ok=True)
@@ -473,7 +495,8 @@ def main(argv: list[str] | None = None) -> int:
         if not a.grade_only:
             meta["commit"] = git("rev-parse", "HEAD") if a.dry else preflight_checks()
             for arm in resolve_arms(a.setups):
-                meta["setups"].setdefault(arm, {})
+                if not (a.latency and arm in BENCH["baselines"]):
+                    meta["setups"].setdefault(arm, {})
             # Every arm of the folder gets the digest of the code that asks it now, so a resume never files an answer
             # under the digest of older code.
             for arm, info in meta["setups"].items():
