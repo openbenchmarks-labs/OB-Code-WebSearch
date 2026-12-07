@@ -434,12 +434,12 @@ def show(board: dict) -> None:
         print(f"not publishable: {line}")
 
 
-def latest_open(set_name: str, dry: bool) -> str | None:
-    """The newest run folder of this set (dry or paid) whose window has not ended, so running the same command again
-    resumes it instead of asking every answer a second time."""
+def latest_open(set_name: str, dry: bool, latency: int | None) -> str | None:
+    """The newest run folder of this set (dry or paid, times-only or not, as asked) whose window has not ended, so
+    running the same command again resumes it instead of asking every answer a second time."""
     for path in sorted(RUNS.glob(f"{set_name}-*/run.json"), reverse=True):
         meta = json.loads(path.read_text())
-        if meta["set"] != set_name or meta["dry"] != dry:
+        if meta["set"] != set_name or meta["dry"] != dry or meta.get("latency") != latency:
             continue
         asked = [r["asked_at"] for r in read_rows(path.parent / "answers.jsonl")]
         hours = (datetime.now(UTC) - datetime.fromisoformat(min(asked))).total_seconds() / 3600 if asked else 0
@@ -466,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         rows = {qid: rows[qid] for qid in sorted(drawn)}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
     RUNS.mkdir(exist_ok=True)
-    run_id = a.run or (None if a.new else latest_open(a.set, a.dry))
+    run_id = a.run or (None if a.new else latest_open(a.set, a.dry, a.latency))
     if a.grade_only and not run_id:
         raise SystemExit("--grade-only needs --run <id>")
     if run_id:
