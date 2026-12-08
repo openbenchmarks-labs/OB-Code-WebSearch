@@ -14,7 +14,8 @@ one question at a time with the setups side by side, no baselines, and a board m
 scores of a sample are not the set's.
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
-answers.jsonl (one row per answer, appended; an answer asked again is a later row), judged/1.jsonl (the grade of every
+answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
+call's time and each model turn's), judged/1.jsonl (the grade of every
 current answer) and board.json (judge/board.py). runs/spend.jsonl is the benchmark's spend across every run: before a
 paid run its expected cost (`answer_usd.expected`) must fit `budget_usd` with what is already recorded, and `ob check
 spend` must pass where `ob` is installed; each paid answer then holds the most it can cost (the model's and the setup's
@@ -279,7 +280,7 @@ class Run:
             fault = out["status"] == "infra_error" and bool(out.get("vendor_fault"))
             body = {"status": "vendor_error" if fault and last else out["status"], "answer": out.get("answer") or "",
                     "error": out.get("error"), "cost_usd": float(out.get("cost_usd") or 0), "facts": out.get("facts"),
-                    **({"vendor_fault": True} if fault else {})}
+                    **({"calls": out["calls"]} if out.get("calls") else {}), **({"vendor_fault": True} if fault else {})}
         except Exception as exc:  # noqa: BLE001 - a crash may have sent paid calls, so it costs the full hold
             body = {"status": "infra_error", "answer": "", "error": f"{type(exc).__name__}: {exc}", "cost_usd": hold}
         row = {"setup": arm, "digest": self.meta["setups"][arm]["digest"], "question": qid, "repeat": rep, **body,

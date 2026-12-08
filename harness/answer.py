@@ -309,6 +309,14 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "error": run.error,
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
+        # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
+        # only per question; a call whose request never went out has no vendor time
+        "calls": {
+            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries}
+                       for c in run.searches if c.request_attempted],
+            "fetch": [{"ms": c.latency_ms, "ok": not c.error} for c in run.fetches if c.request_attempted],
+            "turn_ms": [t.latency_ms for t in run.llm_turns],
+        },
         **({"vendor_fault": True} if fault else {}),
     }
 
