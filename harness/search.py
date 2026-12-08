@@ -1960,6 +1960,8 @@ def vendor_request(
         error = RuntimeError(f"{type(exc).__name__}: {exc}")
         setattr(error, "vendor_meta", meta)
         raise error from exc
+    opened_ms = connect_ms() - connect_before
+    http_ms = int((time.perf_counter() - started) * 1000 - opened_ms)
     decode_error = False
     try:
         payload: Any = response.json() if response.content else {}
@@ -1969,7 +1971,8 @@ def vendor_request(
     meta: dict[str, Any] = {
         "endpoint": url,
         "http_status": response.status_code,
-        "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
+        "http_ms": http_ms,
+        "connect_ms": round(opened_ms),
         "request": request,
         "response": {"headers": dict(response.headers)},
     }

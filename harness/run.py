@@ -9,9 +9,10 @@ The same command run again resumes the newest run folder of the set while its `w
 window opens with the folder's first answer); `--new` starts another. A run stopped by the budget, the window, a price
 above its hold or a setup's failures in a row exits 2 and names what stopped it.
 
-`--latency N` is a times-only run: N questions drawn from the set by a seed of the set's sha256 and N, each setup asked
-one question at a time with the setups side by side, no baselines, and a board marked not publishable, because the
-scores of a sample are not the set's.
+`--latency N` is a times-only run: N questions drawn from the set by a seed of the set's sha256 and N, no baselines, the
+setups one after another and each one question at a time after one untimed warm-up search, so exactly one of our calls
+is in flight; a board marked not publishable, because the scores of a sample are not the set's, and latency.md /
+latency.json (harness/latency.py) with each setup's median times per search call, fetch call, model turn and question.
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
@@ -49,6 +50,7 @@ from judge.board import Scoring, plain_board
 from judge.grade import grade
 
 from . import answer as hook
+from . import latency
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = yaml.safe_load((ROOT / "benchmark.yaml").read_text())
@@ -332,15 +334,24 @@ class Run:
                 print(f"asking again: {len(jobs)} answers ended in a failure and have attempts left")
                 if self.stopped.wait(0 if self.dry else RETRY_PAUSE_S):
                     break
-            if first_pass and not self.dry:
-                jobs = self.preflight(jobs)
             if self.meta.get("latency"):
                 by_arm: dict[str, list] = {}
                 for job in jobs:
                     by_arm.setdefault(job[0], []).append(job)
-                with ThreadPoolExecutor(max_workers=len(by_arm)) as pool:
-                    list(pool.map(lambda arm_jobs: [self.ask(job) for job in arm_jobs], by_arm.values()))
+                for arm, arm_jobs in by_arm.items():
+                    if self.stopped.is_set():
+                        break
+                    if not self.dry:
+                        problem = hook.warm_up(arm)
+                        if problem:
+                            print(f"  {arm}: warm-up search failed: {problem}")
+                        if first_pass:
+                            arm_jobs = self.preflight(arm_jobs)
+                    for job in arm_jobs:
+                        self.ask(job)
             else:
+                if first_pass and not self.dry:
+                    jobs = self.preflight(jobs)
                 with ThreadPoolExecutor(max_workers=concurrency) as pool:
                     list(pool.map(self.ask, jobs))
             first_pass = False
@@ -458,7 +469,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry", action="store_true", help="canned replies: no keys, no network, no spend")
     p.add_argument("--grade-only", action="store_true", help="grade and score the run folder, ask nothing")
     p.add_argument("--concurrency", type=int, default=int(BENCH["concurrency"]))
-    p.add_argument("--latency", type=int, metavar="N", help="times only: N sampled questions, each setup one at a time")
+    p.add_argument("--latency", type=int, metavar="N",
+                   help="times only: N sampled questions, the setups one after another, each one question at a time")
     a = p.parse_args(argv)
     questions, set_sha = load_set(a.set, a.questions)
     rows = {q[BENCH["question_id"]]: q for q in questions}
@@ -513,8 +525,10 @@ def main(argv: list[str] | None = None) -> int:
         run = Run(meta["id"], meta, rows, scoring, a.dry)
         left = 0 if a.grade_only else len(run.owed())
         board = run.board(run.judge())
+        if meta.get("latency"):
+            latency.write_report([run_dir], run_dir)
     show(board)
-    print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json")
+    print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json" + (", latency.md" if meta.get("latency") else ""))
     if stopped and left:
         print(f"stopped with {left} answers owed: {stopped}. Fix that, then run the same command again to resume.")
         return 2
