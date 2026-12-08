@@ -483,11 +483,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--concurrency", type=int, default=int(BENCH["concurrency"]))
     p.add_argument("--latency", type=int, metavar="N",
                    help="times only: N sampled questions, the setups one after another, each one question at a time")
+    p.add_argument("--fresh-from", action="append", default=[], metavar="RUN",
+                   help="with --latency: draw only questions this run folder never asked (repeatable), so no vendor "
+                        "answers a question it saw earlier from its cache")
     a = p.parse_args(argv)
     questions, set_sha = load_set(a.set, a.questions)
     rows = {q[BENCH["question_id"]]: q for q in questions}
     if a.latency:
-        drawn = random.Random(f"{set_sha}:{a.latency}").sample(sorted(rows), a.latency)
+        asked = {json.loads(line)["question"] for run in a.fresh_from
+                 for line in (RUNS / run / "answers.jsonl").read_text().splitlines()}
+        fresh = sorted(set(rows) - asked)
+        seed = f"{set_sha}:{a.latency}" + "".join(f":{r}" for r in sorted(a.fresh_from))
+        drawn = random.Random(seed).sample(fresh, a.latency)
         rows = {qid: rows[qid] for qid in sorted(drawn)}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
     RUNS.mkdir(exist_ok=True)
@@ -500,14 +507,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"runs/{run_id} is a {'dry ' if meta['dry'] else ''}{meta['set']} run")
         if meta["set_sha256"] != set_sha:
             raise SystemExit(f"runs/{run_id} ran another {a.set} set file (sha256 {meta['set_sha256']})")
-        if meta.get("latency") != a.latency:
-            raise SystemExit(f"runs/{run_id} was run with --latency {meta.get('latency')}")
+        if meta.get("latency") != a.latency or meta.get("fresh_from", []) != sorted(a.fresh_from):
+            raise SystemExit(f"runs/{run_id} was run with --latency {meta.get('latency')} "
+                             f"--fresh-from {meta.get('fresh_from', [])}")
         print(f"resuming runs/{run_id}")
     else:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         kind = f"{a.set}-latency" if a.latency else a.set
         meta = {"id": f"{kind}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
-                "set_sha256": set_sha, "latency": a.latency,
+                "set_sha256": set_sha, "latency": a.latency, "fresh_from": sorted(a.fresh_from),
                 "repeats": int(scoring.block["sets"][a.set]) if scoring else int(BENCH["repeats"]), "setups": {}}
     run_dir = RUNS / meta["id"]
     run_dir.mkdir(exist_ok=True)
