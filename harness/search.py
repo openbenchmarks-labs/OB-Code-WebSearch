@@ -1932,6 +1932,7 @@ def vendor_request(
     params: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     request = {"method": method, "url": url}
+    sent_at = time.time()
     session = session_for(url)
     connect_before = connect_ms()
     started = time.perf_counter()
@@ -1951,6 +1952,7 @@ def vendor_request(
             "http_status": None,
             "http_ms": int((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "request": request,
+            "sent_at": sent_at,
             # No connection was opened during the call, so it went out on a kept-open one; a connection error there
             # (not a timeout) is that connection dropping under us, which a new connection per call never meets.
             "reused_connection": reused,
@@ -1974,6 +1976,7 @@ def vendor_request(
         "http_ms": http_ms,
         "connect_ms": round(opened_ms),
         "request": request,
+        "sent_at": sent_at,
         "response": {"headers": dict(response.headers)},
     }
     if decode_error and response.ok:

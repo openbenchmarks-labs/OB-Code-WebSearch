@@ -305,8 +305,10 @@ class Run:
                     print(f"  {arm}: {streak} of our failures in a row, so it is asked nothing more: {row['error']}")
         return row
 
-    def preflight(self, jobs: list) -> list:
-        """One live answer per arm with no answered row yet, before the rest: an arm that cannot answer spends no more."""
+    def preflight(self, jobs: list, *, fatal: bool = True) -> list:
+        """One live answer per arm with no answered row yet, before the rest: an arm that cannot answer spends no more.
+        A times-only run asks its arms one after another, hours apart, so there a failed first answer stops that arm
+        only and the run goes on to the next."""
         answered = {r["setup"] for r in self.answers() if r["status"] in ("ok", "vendor_empty")}
         for arm in self.meta["setups"]:
             first = next((j for j in jobs if j[0] == arm), None)
@@ -315,7 +317,11 @@ class Run:
             jobs.remove(first)
             row = self.ask(first)
             if row is not None and row["status"] not in ("ok", "vendor_empty"):
-                raise SystemExit(f"{arm}: its first answer ended {row['status']}: {row['error']}; fix the setup or key")
+                reason = f"{arm}: its first answer ended {row['status']}: {row['error']}; fix the setup or key"
+                if fatal:
+                    raise SystemExit(reason)
+                self.broken[arm] = reason
+                print(f"  {reason}; it is asked nothing more")
         return jobs
 
     def expected_usd(self) -> float:
@@ -352,7 +358,7 @@ class Run:
                         if problem:
                             print(f"  {arm}: warm-up search failed: {problem}")
                         if first_pass:
-                            arm_jobs = self.preflight(arm_jobs)
+                            arm_jobs = self.preflight(arm_jobs, fatal=False)
                     for job in arm_jobs:
                         self.ask(job)
             else:

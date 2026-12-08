@@ -72,6 +72,7 @@ class SearchCall:
     failure_class: str | None
     request_attempted: bool
     notices: list[dict[str, Any]]
+    sent_at: float | None = None  # epoch seconds the HTTP request went out
 
 
 @dataclass
@@ -82,14 +83,19 @@ class FetchCall:
     http_status: int | None
     failure_class: str | None
     request_attempted: bool
+    sent_at: float | None = None
 
 
 @dataclass
 class LlmTurn:
+    # The attempt that answered, from the SDK's response (httpx `elapsed`): an earlier failed try and the SDK's backoff
+    # before a retry are not in it; wall_ms is the whole call, retries included.
     latency_ms: int
     prompt_tokens: int
     completion_tokens: int
     tool_names: list[str] = field(default_factory=list)
+    wall_ms: int = 0
+    sent_at: float | None = None
 
 
 @dataclass
@@ -137,6 +143,7 @@ def run_agent(
     # searches, which do not use one of the max_searches, are still capped by max_turns. When the turns run out with the
     # model still calling tools, it gets one more turn with tools off to give its answer.
     def ask(tools_off: bool) -> Any:
+        sent_at = time.time()
         llm_started = time.perf_counter()
         request = {
             "model": model, "reasoning": {"effort": reasoning_effort}, "include": ["reasoning.encrypted_content"],
@@ -144,24 +151,28 @@ def run_agent(
             "text": {"format": text_format}, **({"tool_choice": "none"} if tools_off else {}),
         }
         try:
-            response = client.responses.create(**request)
+            raw = client.responses.with_raw_response.create(**request)
+            response = raw.parse()
         except Exception as exc:  # noqa: BLE001
             llm_ms = int((time.perf_counter() - llm_started) * 1000)
             run.llm_ms += llm_ms
             run.error = f"{type(exc).__name__}: {exc}"
-            run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0))
+            run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0, wall_ms=llm_ms,
+                                         sent_at=sent_at))
             return None
-        llm_ms = int((time.perf_counter() - llm_started) * 1000)
+        wall_ms = int((time.perf_counter() - llm_started) * 1000)
         prompt_tokens, completion_tokens = _usage(response)
-        run.llm_ms += llm_ms
+        run.llm_ms += wall_ms
         run.llm_prompt_tokens += prompt_tokens
         run.llm_completion_tokens += completion_tokens
         run.llm_turns.append(
             LlmTurn(
-                latency_ms=llm_ms,
+                latency_ms=int(raw.elapsed.total_seconds() * 1000),
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 tool_names=[_call_name(call) for call in _function_calls(response)],
+                wall_ms=wall_ms,
+                sent_at=sent_at,
             )
         )
         if getattr(response, "status", None) == "incomplete":
@@ -328,6 +339,7 @@ def _run_search(
         failure_class=classify_failure(meta, error),
         request_attempted=bool(meta.get("request")),
         notices=meta.get("notices", []),
+        sent_at=meta.get("sent_at"),
     )
     run.searches.append(hop)
     # Exa's own tool output leads with the notices, then the results: exa_py/tools.py:32-37. Every lane sees what the
@@ -394,6 +406,7 @@ def _run_fetch(
         http_status=meta.get("http_status"),
         failure_class=classify_failure(meta, error),
         request_attempted=bool(meta.get("request")),
+        sent_at=meta.get("sent_at"),
     )
     run.fetches.append(hop)
     fetch_result: dict[str, Any] = {

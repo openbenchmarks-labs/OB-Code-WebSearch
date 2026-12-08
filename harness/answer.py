@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.metadata
 import inspect
@@ -263,14 +264,19 @@ def load_environment() -> None:
         load_dotenv(path)
 
 
+@functools.cache
 def make_llm_client(*, timeout: float, max_retries: int):
-    """OpenAI's API, as the 17 and 20 Nov validation runs used; the Azure deployment has no gpt-6-sol."""
-    from openai import OpenAI
+    """OpenAI's API, as the 17 and 20 Nov validation runs used; the Azure deployment has no gpt-6-sol. One client per
+    process, so every answer's model calls reuse open connections; httpx's default drops an idle one after 5 s, and a
+    model turn after a slow search would pay a new TLS handshake inside its time."""
+    import httpx
+    from openai import DefaultHttpxClient, OpenAI
 
     key = os.environ.get("OPENAI_API_KEY") or ""
     if not key:
         raise SystemExit("set OPENAI_API_KEY")
-    return OpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=600)
+    return OpenAI(api_key=key, timeout=timeout, max_retries=max_retries, http_client=DefaultHttpxClient(limits=limits))
 
 
 def answer(question: dict, setup: str, *, dry: bool) -> dict:
@@ -323,12 +329,15 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
         # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
-        # only per question; a call whose request never went out has no vendor time
+        # only per question; a call whose request never went out has no vendor time; `at` is when it went out (epoch
+        # seconds), so calls of different runs can be checked for overlap
         "calls": {
-            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query}
-                       for c in run.searches if c.request_attempted],
-            "fetch": [{"ms": c.latency_ms, "ok": not c.error} for c in run.fetches if c.request_attempted],
+            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query,
+                        "at": c.sent_at} for c in run.searches if c.request_attempted],
+            "fetch": [{"ms": c.latency_ms, "ok": not c.error, "at": c.sent_at}
+                      for c in run.fetches if c.request_attempted],
             "turn_ms": [t.latency_ms for t in run.llm_turns],
+            "turns": [{"ms": t.latency_ms, "wall_ms": t.wall_ms, "at": t.sent_at} for t in run.llm_turns],
         },
         **({"vendor_fault": True} if fault else {}),
     }
