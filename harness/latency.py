@@ -58,19 +58,39 @@ def current_rows(run_dir: Path) -> list[dict]:
 
 
 def summarize(run_dirs: list[Path]) -> list[dict]:
+    """A query a search backend already got earlier in these folders (from any arm of it) is a repeat: it is counted
+    and left out of the search medians, since a vendor can answer it from its cache."""
     by_arm: dict[str, list[dict]] = defaultdict(list)
     for d in run_dirs:
         for r in current_rows(d):
             by_arm[r["setup"]].append(r)
+    sent: dict[str, list[tuple[float, str, str, dict]]] = defaultdict(list)
+    for arm, rows in by_arm.items():
+        for r in rows:
+            for c in (r.get("calls") or {}).get("search") or []:
+                sent[hook.ARMS[arm][0]].append((c.get("at") or 0.0, c.get("query") or "", arm, c))
+    first: dict[str, list[int]] = defaultdict(list)
+    repeats: dict[str, int] = defaultdict(int)
+    for calls in sent.values():
+        seen: set[str] = set()
+        for _, query, arm, c in sorted(calls, key=lambda x: x[0]):
+            if query and query in seen:
+                repeats[arm] += 1
+            elif c["ok"]:
+                first[arm].append(c["ms"])
+            seen.add(query)
     out = []
     for arm, rows in by_arm.items():
         calls = [r.get("calls") or {} for r in rows]
-        search = [c["ms"] for cs in calls for c in cs.get("search") or [] if c["ok"]]
+        search = first[arm]
         fetch = [c["ms"] for cs in calls for c in cs.get("fetch") or [] if c["ok"]]
         turns = [ms for cs in calls for ms in cs.get("turn_ms") or []]
+        # a question's time leaves out the OpenAI SDK's failed tries and backoff (each turn's wall_ms minus the attempt
+        # that answered), as the model turn column does
         times = [(datetime.fromisoformat(r["ended"]) - datetime.fromisoformat(r["asked_at"])).total_seconds()
+                 - sum(t["wall_ms"] - t["ms"] for t in (r.get("calls") or {}).get("turns") or []) / 1000
                  for r in rows if r["status"] in FINISHED]
-        out.append({"setup": arm, "answers": len(rows), "finished": len(times),
+        out.append({"setup": arm, "answers": len(rows), "finished": len(times), "repeat_queries": repeats[arm],
                     "search_calls": len(search), "search_median_ms": _median(search), "search_p90_ms": pct(search, 0.9),
                     "fetch_calls": len(fetch), "fetch_median_ms": _median(fetch),
                     "turns": len(turns), "turn_median_ms": _median(turns),
@@ -91,17 +111,20 @@ def write_report(run_dirs: list[Path], out_dir: Path) -> Path:
     def s(v):
         return "—" if v is None else f"{v:.1f}"
 
-    lines = ["# WSCA latency, one call in flight", "",
-             ("Each setup ran on its own, one question at a time. True medians. A search or fetch call's time is its "
-              "HTTP time on a kept-open connection, without our connection setup, for calls that returned; a model "
-              "turn's is the model call; a question's is asked to ended, for answers that finished."), "",
+    lines = ["# WSCA latency, one call in flight per vendor", "",
+             ("Each vendor's setups ran one after another, one question at a time; different vendors ran at the same "
+              "time. True medians. A search or fetch call's time is its HTTP time on a kept-open connection, without "
+              "our connection setup, for calls that returned; a query the vendor already got earlier is a repeat, "
+              "counted and left out. A model turn's time is the attempt that answered; a question's is asked to ended "
+              "without the model's failed tries and backoff, for answers that finished."), "",
              ("| Setup | Median per question (s) | Mean per question (s) | Median search call (ms) | p90 search call (ms) "
-              "| Median fetch call (ms) | Median model turn (ms) | Search calls | Answers |"),
-             "|---|---|---|---|---|---|---|---|---|"]
+              "| Median fetch call (ms) | Median model turn (ms) | Search calls | Repeats | Answers |"),
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for st in stats:
         lines.append(f"| {st['setup']} | {s(st['question_median_s'])} | {s(st['question_mean_s'])} | "
                      f"{ms(st['search_median_ms'])} | {ms(st['search_p90_ms'])} | {ms(st['fetch_median_ms'])} | "
-                     f"{ms(st['turn_median_ms'])} | {st['search_calls']} | {st['finished']} of {st['answers']} |")
+                     f"{ms(st['turn_median_ms'])} | {st['search_calls']} | {st['repeat_queries']} | "
+                     f"{st['finished']} of {st['answers']} |")
     path = out_dir / "latency.md"
     path.write_text("\n".join(lines) + "\n")
     return path
