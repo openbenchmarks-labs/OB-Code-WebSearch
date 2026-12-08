@@ -227,33 +227,42 @@ def replay(a: argparse.Namespace) -> int:
         done = {(r["setup"], r["step"]) for r in map(json.loads, filter(str.strip, calls_path.read_text().splitlines()))}
     todo = [st for st in steps if (st[1], st[0]) not in done]
     price = {s: float(hook.price(s).get("list_usd") or 0) for s in setups}
-    estimate = sum(price[s] for _, s, _ in todo)
+    estimate = sum(price[s] for _, s, _ in todo) + sum(price.values())
     print(f"{len(setups)} setups x {m['per_setup']} queries = {len(steps)} calls, {len(todo)} to do; list-price "
           f"estimate ${estimate:.2f}; source {m['source_age_h']} h old -> {out_dir}")
     if not a.yes:
         print("plan only; add --yes to send the calls")
         return 0
     hook.load_environment()
+    RUNS.mkdir(exist_ok=True)
     ledger = Ledger()
     spend_check(estimate, ledger)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not (out_dir / "manifest.json").is_file():
         m["started"] = now()
         (out_dir / "manifest.json").write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
-    backends = {s: vendors.get_backend(s) for s in setups}
-    for s, backend in backends.items():
+    for s in setups:
+        job = f"{out_dir.name}|{s}|warm-up|{uuid.uuid4().hex[:8]}"
+        if not ledger.hold(job, price[s]):
+            print(f"budget: the warm-up would pass budget_usd ({ledger.line()})")
+            return 2
         try:
-            backend.search(hook.PROBE_QUERY, max_results=1)
+            vendors.get_backend(s).search(hook.PROBE_QUERY, max_results=1)
+            cost = price[s]
         except Exception as exc:  # noqa: BLE001 - a failed warm-up only leaves the first call to open the connection
             print(f"warm-up {s}: {type(exc).__name__}: {exc}"[:300])
+            cost = 0.0
+        ledger.settle(job, price[s], cost)
     for n, (step, s, qi) in enumerate(todo, 1):
         job = f"{out_dir.name}|{s}|{step}|{uuid.uuid4().hex[:8]}"
         if not ledger.hold(job, price[s]):
             print(f"budget: the next call would pass budget_usd ({ledger.line()}); run again with --resume")
             summarize_calls(out_dir, setups)
             return 2
+        # a new backend per call, as each answer gets its own (a Parallel tool lane keeps one session per question);
+        # the connection to the host stays open across them
         row = {"step": step, "setup": s, "query_index": qi, "query": own[s][qi], "sent_at": now(),
-               **timed_call(backends[s], own[s][qi])}
+               **timed_call(vendors.get_backend(s), own[s][qi])}
         billed = row["sent"] and row["status"] == "ok" and (row["n_hits"] or hook.price(s).get("bills_empty"))
         row["cost_usd"] = price[s] if billed else 0.0
         ledger.settle(job, price[s], row["cost_usd"])

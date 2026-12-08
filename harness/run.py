@@ -342,7 +342,13 @@ class Run:
                     if self.stopped.is_set():
                         break
                     if not self.dry:
+                        usd = float(hook.price(hook.ARMS[arm][0]).get("list_usd") or 0)
+                        jid = f"{self.meta['id']}|{arm}|warm-up|{uuid.uuid4().hex[:8]}"
+                        if not self.ledger.hold(jid, usd):
+                            self.stop(f"budget: the warm-up would pass budget_usd ({self.ledger.line()})")
+                            break
                         problem = hook.warm_up(arm)
+                        self.ledger.settle(jid, usd, 0.0 if problem else usd)
                         if problem:
                             print(f"  {arm}: warm-up search failed: {problem}")
                         if first_pass:
