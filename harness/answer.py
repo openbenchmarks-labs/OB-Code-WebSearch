@@ -116,6 +116,19 @@ def probe(setup: str) -> dict:
     return {"tool": agent._search_tool(backend), "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
 
 
+def warm_up(arm: str) -> str | None:
+    """One untimed search with the arm's backend, so its first timed answer goes out on a kept-open connection; what
+    went wrong, or None. Sent before a times-only run asks the arm anything."""
+    if ARMS[arm][1] == "no_search":
+        return None
+    load_environment()
+    try:
+        vendors.get_backend(ARMS[arm][0]).search(PROBE_QUERY, max_results=1)
+    except Exception as exc:  # noqa: BLE001 - a failed warm-up only leaves the first call to open the connection
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def digest(arm: str) -> str:
     """What an answer of this arm depends on, as one sha256, as obkit's setup digest was: the request it sends and the
     answer-path code (probe), its mode, the model settings, and what the model is shown (system prompts, answer
@@ -309,6 +322,14 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "error": run.error,
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
+        # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
+        # only per question; a call whose request never went out has no vendor time
+        "calls": {
+            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query}
+                       for c in run.searches if c.request_attempted],
+            "fetch": [{"ms": c.latency_ms, "ok": not c.error} for c in run.fetches if c.request_attempted],
+            "turn_ms": [t.latency_ms for t in run.llm_turns],
+        },
         **({"vendor_fault": True} if fault else {}),
     }
 

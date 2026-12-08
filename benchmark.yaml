@@ -14,7 +14,7 @@ window_hours: 24
 # budget_usd caps the spend harness/run.py records in runs/spend.jsonl, across every run; 0 refuses a paid run.
 concurrency: 16
 repeats: 3
-budget_usd: 0
+budget_usd: 3490
 refresh_days: 30
 not_measured_max: 0.1
 judge_error_max: 0.05

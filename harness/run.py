@@ -3,13 +3,20 @@
     python -B -m harness.run --set public --setups all --dry          # canned replies, no keys, no spend
     python -B -m harness.run --set private --questions FILE --setups firecrawl,keenable_pro
     python -B -m harness.run --set private --questions FILE --run <id> --grade-only
+    python -B -m harness.run --set validation --questions FILE --setups firecrawl,keenable_pro --latency 150
 
 The same command run again resumes the newest run folder of the set while its `window_hours` window is open (the
 window opens with the folder's first answer); `--new` starts another. A run stopped by the budget, the window, a price
 above its hold or a setup's failures in a row exits 2 and names what stopped it.
 
+`--latency N` is a times-only run: N questions drawn from the set by a seed of the set's sha256 and N, no baselines, the
+setups one after another and each one question at a time after one untimed warm-up search, so exactly one of our calls
+is in flight; a board marked not publishable, because the scores of a sample are not the set's, and latency.md /
+latency.json (harness/latency.py) with each setup's median times per search call, fetch call, model turn and question.
+
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
-answers.jsonl (one row per answer, appended; an answer asked again is a later row), judged/1.jsonl (the grade of every
+answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
+call's time and each model turn's), judged/1.jsonl (the grade of every
 current answer) and board.json (judge/board.py). runs/spend.jsonl is the benchmark's spend across every run: before a
 paid run its expected cost (`answer_usd.expected`) must fit `budget_usd` with what is already recorded, and `ob check
 spend` must pass where `ob` is installed; each paid answer then holds the most it can cost (the model's and the setup's
@@ -27,6 +34,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -42,6 +50,7 @@ from judge.board import Scoring, plain_board
 from judge.grade import grade
 
 from . import answer as hook
+from . import latency
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = yaml.safe_load((ROOT / "benchmark.yaml").read_text())
@@ -273,7 +282,7 @@ class Run:
             fault = out["status"] == "infra_error" and bool(out.get("vendor_fault"))
             body = {"status": "vendor_error" if fault and last else out["status"], "answer": out.get("answer") or "",
                     "error": out.get("error"), "cost_usd": float(out.get("cost_usd") or 0), "facts": out.get("facts"),
-                    **({"vendor_fault": True} if fault else {})}
+                    **({"calls": out["calls"]} if out.get("calls") else {}), **({"vendor_fault": True} if fault else {})}
         except Exception as exc:  # noqa: BLE001 - a crash may have sent paid calls, so it costs the full hold
             body = {"status": "infra_error", "answer": "", "error": f"{type(exc).__name__}: {exc}", "cost_usd": hold}
         row = {"setup": arm, "digest": self.meta["setups"][arm]["digest"], "question": qid, "repeat": rep, **body,
@@ -325,10 +334,26 @@ class Run:
                 print(f"asking again: {len(jobs)} answers ended in a failure and have attempts left")
                 if self.stopped.wait(0 if self.dry else RETRY_PAUSE_S):
                     break
-            if first_pass and not self.dry:
-                jobs = self.preflight(jobs)
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                list(pool.map(self.ask, jobs))
+            if self.meta.get("latency"):
+                by_arm: dict[str, list] = {}
+                for job in jobs:
+                    by_arm.setdefault(job[0], []).append(job)
+                for arm, arm_jobs in by_arm.items():
+                    if self.stopped.is_set():
+                        break
+                    if not self.dry:
+                        problem = hook.warm_up(arm)
+                        if problem:
+                            print(f"  {arm}: warm-up search failed: {problem}")
+                        if first_pass:
+                            arm_jobs = self.preflight(arm_jobs)
+                    for job in arm_jobs:
+                        self.ask(job)
+            else:
+                if first_pass and not self.dry:
+                    jobs = self.preflight(jobs)
+                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    list(pool.map(self.ask, jobs))
             first_pass = False
         if self.broken and not self.stop_reason:
             self.stop_reason = "stopped after our failures in a row: " + "; ".join(
@@ -388,6 +413,8 @@ class Run:
                    if e["not_measured"] > float(BENCH["not_measured_max"])]
         refused += [f"{e['setup']}: {e['judge_errors']:.1%} judge errors" for e in ranked
                     if e["judge_errors"] > float(BENCH["judge_error_max"])]
+        if self.meta.get("latency"):
+            refused.append(f"times only: {self.meta['latency']} sampled questions, so its scores are not the set's")
         path = self.dir / "answers.jsonl"
         board = {"run": self.meta["id"], "set": self.meta["set"], "dry": self.meta["dry"],
                  "lock": f"1@{self.meta.get('commit', '')[:12]}", "rules": "judge/board.py", "unit": "questions",
@@ -419,12 +446,12 @@ def show(board: dict) -> None:
         print(f"not publishable: {line}")
 
 
-def latest_open(set_name: str, dry: bool) -> str | None:
-    """The newest run folder of this set (dry or paid) whose window has not ended, so running the same command again
-    resumes it instead of asking every answer a second time."""
+def latest_open(set_name: str, dry: bool, latency: int | None) -> str | None:
+    """The newest run folder of this set (dry or paid, times-only or not, as asked) whose window has not ended, so
+    running the same command again resumes it instead of asking every answer a second time."""
     for path in sorted(RUNS.glob(f"{set_name}-*/run.json"), reverse=True):
         meta = json.loads(path.read_text())
-        if meta["set"] != set_name or meta["dry"] != dry:
+        if meta["set"] != set_name or meta["dry"] != dry or meta.get("latency") != latency:
             continue
         asked = [r["asked_at"] for r in read_rows(path.parent / "answers.jsonl")]
         hours = (datetime.now(UTC) - datetime.fromisoformat(min(asked))).total_seconds() / 3600 if asked else 0
@@ -442,12 +469,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry", action="store_true", help="canned replies: no keys, no network, no spend")
     p.add_argument("--grade-only", action="store_true", help="grade and score the run folder, ask nothing")
     p.add_argument("--concurrency", type=int, default=int(BENCH["concurrency"]))
+    p.add_argument("--latency", type=int, metavar="N",
+                   help="times only: N sampled questions, the setups one after another, each one question at a time")
     a = p.parse_args(argv)
     questions, set_sha = load_set(a.set, a.questions)
     rows = {q[BENCH["question_id"]]: q for q in questions}
+    if a.latency:
+        drawn = random.Random(f"{set_sha}:{a.latency}").sample(sorted(rows), a.latency)
+        rows = {qid: rows[qid] for qid in sorted(drawn)}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
     RUNS.mkdir(exist_ok=True)
-    run_id = a.run or (None if a.new else latest_open(a.set, a.dry))
+    run_id = a.run or (None if a.new else latest_open(a.set, a.dry, a.latency))
     if a.grade_only and not run_id:
         raise SystemExit("--grade-only needs --run <id>")
     if run_id:
@@ -456,11 +488,14 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"runs/{run_id} is a {'dry ' if meta['dry'] else ''}{meta['set']} run")
         if meta["set_sha256"] != set_sha:
             raise SystemExit(f"runs/{run_id} ran another {a.set} set file (sha256 {meta['set_sha256']})")
+        if meta.get("latency") != a.latency:
+            raise SystemExit(f"runs/{run_id} was run with --latency {meta.get('latency')}")
         print(f"resuming runs/{run_id}")
     else:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        meta = {"id": f"{a.set}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
-                "set_sha256": set_sha,
+        kind = f"{a.set}-latency" if a.latency else a.set
+        meta = {"id": f"{kind}-{stamp}{'-dry' if a.dry else ''}", "set": a.set, "dry": a.dry, "created": now(),
+                "set_sha256": set_sha, "latency": a.latency,
                 "repeats": int(scoring.block["sets"][a.set]) if scoring else int(BENCH["repeats"]), "setups": {}}
     run_dir = RUNS / meta["id"]
     run_dir.mkdir(exist_ok=True)
@@ -473,7 +508,8 @@ def main(argv: list[str] | None = None) -> int:
         if not a.grade_only:
             meta["commit"] = git("rev-parse", "HEAD") if a.dry else preflight_checks()
             for arm in resolve_arms(a.setups):
-                meta["setups"].setdefault(arm, {})
+                if not (a.latency and arm in BENCH["baselines"]):
+                    meta["setups"].setdefault(arm, {})
             # Every arm of the folder gets the digest of the code that asks it now, so a resume never files an answer
             # under the digest of older code.
             for arm, info in meta["setups"].items():
@@ -489,8 +525,10 @@ def main(argv: list[str] | None = None) -> int:
         run = Run(meta["id"], meta, rows, scoring, a.dry)
         left = 0 if a.grade_only else len(run.owed())
         board = run.board(run.judge())
+        if meta.get("latency"):
+            latency.write_report([run_dir], run_dir)
     show(board)
-    print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json")
+    print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json" + (", latency.md" if meta.get("latency") else ""))
     if stopped and left:
         print(f"stopped with {left} answers owed: {stopped}. Fix that, then run the same command again to resume.")
         return 2
