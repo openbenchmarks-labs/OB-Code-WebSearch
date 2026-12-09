@@ -328,10 +328,11 @@ def _rest_route(call: dict, right: dict) -> bool:
 def _rest_matches(call: dict, right: dict) -> bool:
     if not _rest_route(call, right):
         return False
-    query = str(call.get('path')) + '&' + '&'.join(map(str, call.get('fields') or []))
     need = ([right['require_query']] if right.get('require_query') else []) + _expands(right['address'])
-    if not all(re.search(r'(?:^|[?&\s])\$?expand=[^&\s]*\b' + re.escape(n) + r'\b', query, re.I) for n in need):
-        return False
+    if need:
+        expanded = ' '.join(v for e in _entries(call) for k, v in _values(e) if k == 'expand')
+        if not all(re.search(r'\b' + re.escape(n) + r'\b', expanded, re.I) for n in need):
+            return False
     return _gives_all(call, right)
 
 
