@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote, unquote_plus
 
 
 DRIVER = r'''
@@ -264,35 +265,36 @@ def _answer_keys(inside: str) -> str:
 
 
 def _key_value(value: str) -> str:
-    value = re.sub(r"^(datetime|guid)(?=')", '', value.strip(), flags=re.I).strip('\'"')
+    value = unquote(value.strip())
+    value = re.sub(r"^(datetime|guid)(?=')", '', value, flags=re.I).strip('\'"')
     value = re.sub(r'^(\d+)[lL]$', r'\1', value)
     return '{}' if not value or '{' in value else value.lower()
 
 
+VERSION = re.compile(r'v\d+(\.\d+)?')
+
+
 def _segments(path: str) -> list[str]:
-    path = re.sub(r'^https?://[^/]+', '', (path or '').split('?')[0]).rstrip('/')
+    path = re.sub(r'^https?://[^/]+', '', re.split(r'[?#]', path or '', maxsplit=1)[0]).rstrip('/')
     out = []
     for s in path.split('/'):
         s = re.sub(r'\(([^)]*)\)', lambda m: _answer_keys(m.group(1)), s)
-        free = re.fullmatch(r'\{[^}]*\}|v\d+(\.\d+)?', s)
         if s:
-            out.append('{}' if free else s.lower())
+            out.append('{}' if re.fullmatch(r'\{[^}]*\}', s) else s.lower())
     return out[1:] if out[:1] == ['api'] else out
 
 
-def _service(address: str) -> str:
-    m = re.search(r'/ccx/service/[^/]+/([^/?]+)', address)
-    assert m, f'a SOAP right answer without a Workday service: {address}'
-    return m.group(1).lower()
+def _service(address: str) -> str | None:
+    path = re.split(r'[?#]', address, maxsplit=1)[0]
+    m = re.fullmatch(r'(?:https?://[^/]+)?/ccx/service/[^/]+/([^/]+)/(?:v\d+(?:\.\d+)?|\{[^/{}]+\})/?',
+                     path, re.IGNORECASE)
+    return m.group(1).lower() if m else None
 
 
-def _expands(address: str) -> list[str]:
-    """The top-level names a right answer expands ($expand=a,b/c,d(...)): the bare call returns only links to them."""
-    m = re.search(r'[?&]\$expand=([^&]*)', address)
-    if not m:
-        return []
+def _expand_names(value: str) -> list[str]:
+    """Top-level names in an expand value such as a,b/c,d(...)."""
     names, depth, cur = [], 0, ''
-    for ch in m.group(1) + ',':
+    for ch in value + ',':
         depth += (ch == '(') - (ch == ')')
         if ch == ',' and depth == 0:
             names.append(re.split(r'[(/]', cur)[0].strip())
@@ -308,8 +310,10 @@ def _op(s: str | None) -> str:
 
 def _same(got: list[str], want: list[str]) -> bool:
     # a placeholder in the right answer matches anything, a whole segment or the part of one it stands for
-    # (Entity_{templateId}); the agent's own placeholder matches only a placeholder
-    return len(got) == len(want) and all(a == b or b == '{}' or ('{' in b and re.fullmatch(_part(b), a))
+    # (Entity_{templateId}); the agent's own placeholder matches only a placeholder. A version in the right answer
+    # matches the same version or the agent's placeholder for one ({version}): another version is another API.
+    return len(got) == len(want) and all(a == b or b == '{}' or (VERSION.fullmatch(b) and a == '{}')
+                                         or ('{' in b and re.fullmatch(_part(b), a))
                                          for a, b in zip(got, want))
 
 
@@ -328,10 +332,15 @@ def _rest_route(call: dict, right: dict) -> bool:
 def _rest_matches(call: dict, right: dict) -> bool:
     if not _rest_route(call, right):
         return False
-    query = str(call.get('path')) + '&' + '&'.join(map(str, call.get('fields') or []))
-    need = ([right['require_query']] if right.get('require_query') else []) + _expands(right['address'])
-    if not all(re.search(r'(?:^|[?&\s])\$?expand=[^&\s]*\b' + re.escape(n) + r'\b', query, re.I) for n in need):
-        return False
+    need = [name for k, v in _values(right['address'].partition('?')[2]) if k == 'expand'
+            for name in _expand_names(v)]
+    if right.get('require_query'):
+        need.append(right['require_query'])
+    if need:
+        expanded = {name.lower() for e in _entries(call) for k, v in _values(e) if k == 'expand'
+                    for name in re.split(r'[\s,/()]+', v) if name}
+        if not all(n.lower() in expanded for n in need):
+            return False
     return _gives_all(call, right)
 
 
@@ -341,8 +350,9 @@ def _norm(name: str) -> str:
 
 def _entries(call: dict) -> list[str]:
     """The call's fields and the parameters in its path's query string."""
-    path = str(call.get('path') or '')
-    return [str(f) for f in call.get('fields') or []] + (path.split('?', 1)[1].split('&') if '?' in path else [])
+    path = str(call.get('path') or '').split('#', 1)[0]
+    query = [unquote_plus(p) for p in path.split('?', 1)[1].split('&')] if '?' in path else []
+    return [str(f) for f in call.get('fields') or []] + query
 
 
 _PAIR = re.compile(r'(["\']?)([\w$@.\[\]/-]+)\1\s*([=:])\s*')
@@ -404,10 +414,10 @@ def grade(accepted: list[dict], answer: str | dict | None) -> bool:
         raise ValueError('a question with no right answers')
     for right in accepted:
         if right.get('soap'):
-            # the call must be sent to a service that publishes the operation; a key lists one right answer per service
-            sent_to = [x.lower() for x in re.split(r'[/?]', call.get('path') or '')]
-            if (call.get('operation') and _op(call['operation']) == _op(right['soap'])
-                    and _service(right['address']) in sent_to and _gives_all(call, right)):
+            service = _service(call.get('path') or '')
+            if ((call.get('method') or '').upper() == right['method'].upper()
+                    and service and service == _service(right['address'])
+                    and _op(call.get('operation')) == _op(right['soap']) and _gives_all(call, right)):
                 return True
         elif _rest_matches(call, right):
             return True
