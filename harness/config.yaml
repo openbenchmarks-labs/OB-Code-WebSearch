@@ -5,7 +5,9 @@ limits:
   max_searches: 5
   max_fetches: 5
   results_per_search: 8
-usd_per_mtok: {input: 2.00, output: 10.00}
+# OpenAI standard short-context rates for gpt-6-sol (developers.openai.com/api/docs/pricing, read 10 Dec 2026): cached
+# input is a cache read; writes cost 1.25x input for the default 30-minute lifetime and 2.5x for 12 hours.
+usd_per_mtok: {input: 2.00, cached_input: 0.20, cache_write_30m: 2.50, cache_write_12h: 5.00, output: 10.00}
 # The model cost of one answer at usd_per_mtok, the rates the harness bills each answer at; search and fetch fees are each
 # setup's pricing.answer_usd in tools/. An answer that costs more than its hold stops the run, so max sits about 3x above
 # the largest answer seen.
