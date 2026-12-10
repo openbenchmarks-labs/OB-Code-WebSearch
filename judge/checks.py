@@ -281,7 +281,7 @@ def _segments(path: str) -> list[str]:
         s = re.sub(r'\(([^)]*)\)', lambda m: _answer_keys(m.group(1)), s)
         if s:
             out.append('{}' if re.fullmatch(r'\{[^}]*\}', s) else s.lower())
-    return out[1:] if out[:1] == ['api'] else out
+    return out
 
 
 def _service(address: str) -> str | None:
