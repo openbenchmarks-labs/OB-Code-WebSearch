@@ -1,6 +1,6 @@
 """Web-search backends: the HTTP call and hit shape for Parallel, Firecrawl, Exa, Linkup, Tavily, Brave (LLM Context),
-SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble and Keenable. `tools/*.yaml` names the setups and the
-modes each runs in."""
+SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble, Keenable and String. `tools/*.yaml` names the setups
+and the modes each runs in."""
 
 from __future__ import annotations
 
@@ -78,6 +78,7 @@ TINYFISH_FETCH_TIMEOUT_S = 150
 TAKO_SEARCH_URL = "https://tako.com/api/v3/search"
 PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search"
 KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+STRING_SEARCH_URL = "https://request.usestring.ai/v1/search"
 # Failures that stop the attempt without a score, so the answer is asked again (up to the scoring block's `attempts`):
 # ours (a local error, our network, our key or account, a redirect, a 429 from our key's rate limit or our concurrency)
 # and an outage at the vendor (VENDOR_FAULTS).
@@ -1338,6 +1339,45 @@ class KeenableProSnippet4000(KeenableSearch):
     snippet_max_length = 4000
 
 
+class StringSearch(IntentTool):
+    """String Web Access search, keyed `POST /v1/search`, search-only.
+
+    The body is `query` and `engine: "google"`, the documented default, sent so the setup names it. `searchCount` is
+    left out: without it a search is one Google results page, about eight to ten results, billed as one search, while
+    with it further pages are fetched and each is billed (docs.usestring.ai/api-reference/search, Result count and
+    paging), so the page is sliced to max_results. The model writes `query` in the wording of String's MCP
+    `web_access_search` tool (mcp.usestring.ai, read 4 Dec 2026); the tool's optional `language`, `dateRange`,
+    `sortBy`, `safeSearch`, `autocorrect` and `verbatim` are filters the board fixes, so they are left out. Search-only
+    here: String's Markdown fetch answers `text/markdown`, and vendor_request reads JSON.
+    """
+
+    name = "string"
+    # "Quoted phrases and `site:` pass through (`site:example.com pricing` keeps results on that host)" (the same tool
+    # text); the search body has no domain filter, so `site:` stays in the query as written.
+    site_lift: SiteLift = False
+    query_description = "The search query. Be specific and descriptive for best results."
+    last_meta: dict[str, Any] | None = None
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+        key = os.environ.get("STRING_API_KEY")
+        if not key:
+            raise RuntimeError(f"STRING_API_KEY is required for {self.name}")
+        sent, _ = site_request(self, query)
+        payload, _ = vendor_call(
+            self,
+            "POST",
+            STRING_SEARCH_URL,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json_body={"query": sent, "engine": "google"},
+            timeout=SEARCH_TIMEOUT_S,
+        )
+        return parse_string_hits(payload, max_results=max_results)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        del url, objective
+        raise RuntimeError(f"{self.name} is String search-only; web_fetch is not wired")
+
+
 def parse_parallel_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
     hits: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1845,6 +1885,25 @@ def parse_keenable_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS)
     return hits
 
 
+def parse_string_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+    """results[].url / title / snippet in rank order. A result has no `url` when Google linked it only through a
+    redirect whose destination is not known (docs.usestring.ai/api-reference/search, Results); it is skipped."""
+    rows = (payload or {}).get("results") if isinstance(payload, dict) else None
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        url = str(item["url"])
+        if url in seen:
+            continue
+        seen.add(url)
+        hits.append({"url": url, "title": str(item.get("title") or ""), "snippet": str(item.get("snippet") or "")})
+        if len(hits) >= max_results:
+            break
+    return hits
+
+
 def parse_tavily_extract(
     payload: Any,
     *,
@@ -2030,6 +2089,10 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     if (status == 403 and meta.get("endpoint") == FIRECRAWL_SCRAPE_URL
             and "do not support this site" in str(meta.get("error_body") or "")):
         return "provider_http"
+    # String documents a search 403 as "The search engine refused the request. Retrying later may succeed."
+    # (docs.usestring.ai/api-reference/search, Status codes); a bad key is its 401.
+    if status == 403 and meta.get("endpoint") == STRING_SEARCH_URL:
+        return "provider_http"
     if status in (401, 403):
         return "auth_configuration"
     if status == 429:
@@ -2105,6 +2168,7 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "keenable_pro": KeenableSearch,
     "keenable_realtime": KeenableRealtime,
     "keenable_pro_snippet4000": KeenableProSnippet4000,
+    "string": StringSearch,
 }
 
 
