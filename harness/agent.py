@@ -292,11 +292,9 @@ def _run_search(
     if left <= 0:
         conversation.append(_tool_output(call, {"error": "search budget exhausted; answer now"}))
         return
-    budget_note = ""
     if queries_field and len(request[queries_field]) > left:
         request[queries_field] = request[queries_field][:left]
         query = json.dumps(request, ensure_ascii=False)
-        budget_note = f"only {left} of your searches were left, so only the first {left} queries were run"
     n_queries = len(request[queries_field]) if queries_field else 1
     search_started = time.perf_counter()
     meta: dict[str, Any] = {}
@@ -330,11 +328,10 @@ def _run_search(
         notices=meta.get("notices", []),
     )
     run.searches.append(hop)
-    # Exa's own tool output leads with the notices, then the results: exa_py/tools.py:32-37. Every lane sees what the
-    # search used of its budget, so no setup knows more about its remaining searches than another.
+    # Exa's own tool output leads with the notices, then the results: exa_py/tools.py:32-37. No lane is shown how many
+    # searches it has left, so no setup knows more about its remaining searches than another.
     tool_result: dict[str, Any] = {**(request if tool_lane else {"query": query}),
                                    **({"notices": hop.notices} if hop.notices else {}),
-                                   "budget": _budget_text(n_queries, hop.n_hits > 0, left, budget_note),
                                    "hits": hits}
     if error:
         # The vendor's own error text, the same for every vendor, so the model can act on it.
@@ -349,14 +346,6 @@ def _run_search(
 def _latency_ms(meta: dict[str, Any], started: float) -> int:
     """Vendor latency is the HTTP call alone (`http_ms`), falling back to wall time when no HTTP call ran."""
     return int(meta["http_ms"] if meta.get("http_ms") is not None else (time.perf_counter() - started) * 1000)
-
-
-def _budget_text(n_queries: int, counted: bool, left: int, truncated: str) -> str:
-    """What a search used of the search budget, in the tool result."""
-    used = n_queries if counted else 0
-    text = f"{n_queries} queries: used {used} of your searches, {left - used} left" if n_queries > 1 else (
-        f"used {used} of your searches, {left - used} left")
-    return f"{truncated}; {text}" if truncated else text
 
 
 def _run_fetch(
