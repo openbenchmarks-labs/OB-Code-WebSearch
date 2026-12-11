@@ -160,7 +160,7 @@ def plain_board(graded: dict[str, dict[str, list[bool]]], board_of: dict[str, st
     """The public set's board, as obkit published it: a question passes when most of its runs pass; each setup's pass
     rate over its questions with a Wilson interval; setups in one list, best rate first, then the higher Wilson low,
     then the name. A setup starts a new tier when the leader of the tier above passes significantly more of the same
-    questions (exact sign test, p < 0.05)."""
+    questions (exact sign test, p < 0.05). A baseline keeps its rate and interval but takes no rank or tier."""
     items = {s: {q: 2 * sum(vs) > len(vs) for q, vs in by_q.items()} for s, by_q in graded.items()}
     out = {}
     for setup, by_q in items.items():
@@ -171,14 +171,16 @@ def plain_board(graded: dict[str, dict[str, list[bool]]], board_of: dict[str, st
                       "score": rate, "interval": wilson(passed, n), "above": []}
     order = sorted(out, key=lambda s: (1, 0.0, 0.0, s) if out[s]["rate"] is None
                    else (0, -out[s]["rate"], -out[s]["wilson"][0], s))
-    leader, tier = (order[0] if order else None), 1
-    for i, setup in enumerate(order):
+    ranked = [s for s in order if s not in baselines]
+    leader, tier = (ranked[0] if ranked else None), 1
+    for i, setup in enumerate(ranked):
         if setup != leader:
             test = sign_test(items[leader], items[setup])
             if test["p"] < ALPHA and test["only_this"] > test["only_other"]:
                 tier, leader = tier + 1, setup
         out[setup] |= {"rank": i + 1, "tier": tier}
-        if i + 1 < len(order):
-            out[setup]["vs_next"] = {"setup": order[i + 1], **sign_test(items[setup], items[order[i + 1]])}
-    ranked = [s for s in order if s not in baselines]
+        if i + 1 < len(ranked):
+            out[setup]["vs_next"] = {"setup": ranked[i + 1], **sign_test(items[setup], items[ranked[i + 1]])}
+    for setup in baselines & out.keys():
+        out[setup] |= {"rank": None, "tier": None}
     return {"setups": out, "order": order, "interval": "wilson", "first": ranked[0] if ranked else None}

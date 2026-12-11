@@ -30,6 +30,8 @@ CANNED_FACTS = {
     "search_ms": 0,
     "fetch_ms": 0,
     "input_tokens": 0,
+    "cached_input_tokens": 0,
+    "cache_write_tokens": 0,
     "output_tokens": 0,
 }
 PROBE_QUERY = "probe: Workday Get_Workers SOAP operation"
@@ -290,10 +292,19 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     sent = [call for call in run.searches if call.request_attempted]
     pricing = price(ARMS[setup][0])
     billed = sum(1 for call in sent if not call.error and (call.n_hits or pricing.get("bills_empty")))
-    fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
+    # A fetch the vendor answered (HTTP 2xx) with a document but no text in it is still billed where the vendor bills
+    # every document it returns (`fetch_bills_empty`); a 2xx reporting failure, or no document, is not. A fetch costs
+    # `fetch_usd` per credit the vendor reports for it (a Firecrawl PDF is a credit per parsed page), else one.
+    fetched = sum(call.credits for call in run.fetches if call.request_attempted and (
+        not call.error or (pricing.get("fetch_bills_empty") and 200 <= (call.http_status or 0) < 300
+                           and str(call.error).endswith(vendors.NO_DOCUMENT_TEXT))))
     per_mtok = CONFIG["usd_per_mtok"]
     vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
-    llm_cost = (run.llm_prompt_tokens * per_mtok["input"] + run.llm_completion_tokens * per_mtok["output"]) / 1e6
+    cached, write_30m, write_12h = run.llm_cached_prompt_tokens, run.llm_cache_write_30m_tokens, run.llm_cache_write_12h_tokens
+    plain = run.llm_prompt_tokens - cached - write_30m - write_12h
+    llm_cost = (plain * per_mtok["input"] + cached * per_mtok["cached_input"]
+                + write_30m * per_mtok["cache_write_30m"] + write_12h * per_mtok["cache_write_12h"]
+                + run.llm_completion_tokens * per_mtok["output"]) / 1e6
     cost_facts = {
         "llm_cost_usd": round(llm_cost, 6),
         "vendor_cost_usd": round(vendor_cost, 6),
@@ -301,6 +312,8 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "search_ms": sum(call.latency_ms for call in run.searches),
         "fetch_ms": sum(call.latency_ms for call in run.fetches),
         "input_tokens": run.llm_prompt_tokens,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": write_30m + write_12h,
         "output_tokens": run.llm_completion_tokens,
     }
     # run.error is set by a model failure or cut-off reply, or by a search failure the harness leaves unscored (search.py
@@ -309,10 +322,17 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     # answer's last attempt as the vendor's miss.
     fault = bool(run.error) and any(
         call.error == run.error and call.failure_class in vendors.VENDOR_FAULTS for call in [*run.searches, *run.fetches])
+    error = run.error
+    rejected = False
     if run.error:
         status = "infra_error"
     elif sent and all(call.error for call in sent):
-        status = "vendor_error"
+        # Every search the API was sent came back a 4xx rejection: asked again like an outage, and the vendor's miss
+        # on the last attempt, so one malformed request of ours never costs a vendor a question on its first try.
+        rejected = all(call.failure_class == "request_rejected" for call in sent)
+        status = "infra_error" if rejected else "vendor_error"
+        error = sent[-1].error if rejected else None
+        fault = fault or rejected
     elif sent and all(not call.error and call.n_hits == 0 for call in sent):
         status = "vendor_empty"
     else:
@@ -320,16 +340,20 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     return {
         "answer": run.answer,
         "status": status,
-        "error": run.error,
+        "error": error,
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
+        **({"request_rejected": True} if rejected else {}),
         # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
         # only per question; a call whose request never went out has no vendor time
         "calls": {
-            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query}
+            "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query,
+                        **({"failure_class": c.failure_class, "http_status": c.http_status} if c.error else {})}
                        for c in run.searches if c.request_attempted],
-            "fetch": [{"ms": c.latency_ms, "ok": not c.error} for c in run.fetches if c.request_attempted],
-            "turn_ms": [t.latency_ms for t in run.llm_turns],
+            "fetch": [{"ms": c.latency_ms, "ok": not c.error, "credits": c.credits,
+                       **({"failure_class": c.failure_class, "http_status": c.http_status} if c.error else {})}
+                      for c in run.fetches if c.request_attempted],
+            "turn_ms": [t.latency_ms for t in run.llm_turns if t.ok],
         },
         **({"vendor_fault": True} if fault else {}),
     }

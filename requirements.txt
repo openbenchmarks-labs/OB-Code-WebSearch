@@ -54,4 +54,6 @@ typing-extensions==4.16.0
 typing-inspection==0.4.5
     # via pydantic
 urllib3==2.8.0
-    # via requests
+    # via
+    #   -r harness/requirements.in
+    #   requests

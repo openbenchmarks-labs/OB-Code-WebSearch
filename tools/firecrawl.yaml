@@ -6,10 +6,15 @@ setups:
       list_usd: 0.01
       basis: list
       bills_empty: false
+      # per credit the scrape reply reports (`creditsUsed`): 1 for a page, 1 per parsed page for a PDF, which the harness
+      # caps at 11 pages (harness/search.py FIRECRAWL_PDF_MAX_PAGES)
       fetch_usd: 0.005
-      fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page) at https://www.firecrawl.dev/pricing (1,000 extra credits per $5)
-      fetch_date: 2026-11-23
-      answer_usd: {expected: 0.0496, max: 0.075, source: "17 Nov val run, 322 answers per mode, search_only 4.72 billed searches, search_and_fetch 3.96 searches + 2.51 fetches", date: 2026-11-23}
+      fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page; PDF parsing +1 credit / PDF page) at https://www.firecrawl.dev/pricing (1,000 extra credits per $5)
+      fetch_date: 2026-12-11
+      # "What decides the charge is whether Firecrawl returned a document, not whether the target site returned a
+      # successful HTTP status code" (docs.firecrawl.dev/billing, When credits are charged, read 10 Dec 2026)
+      fetch_bills_empty: true
+      answer_usd: {expected: 0.0542, max: 0.325, source: "17 Nov val run, 322 answers per mode, search_only 4.72 billed searches, search_and_fetch 3.96 searches + 2.51 fetches, 1.7% of fetches PDFs at 11 credits; expected is the search_and_fetch figure, the higher; max 5 searches + 5 fetches of 11 credits", date: 2026-12-11}
   firecrawl_domains:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only

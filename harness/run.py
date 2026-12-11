@@ -282,7 +282,8 @@ class Run:
             fault = out["status"] == "infra_error" and bool(out.get("vendor_fault"))
             body = {"status": "vendor_error" if fault and last else out["status"], "answer": out.get("answer") or "",
                     "error": out.get("error"), "cost_usd": float(out.get("cost_usd") or 0), "facts": out.get("facts"),
-                    **({"calls": out["calls"]} if out.get("calls") else {}), **({"vendor_fault": True} if fault else {})}
+                    **({"calls": out["calls"]} if out.get("calls") else {}), **({"vendor_fault": True} if fault else {}),
+                    **({"request_rejected": True} if out.get("request_rejected") else {})}
         except Exception as exc:  # noqa: BLE001 - a crash may have sent paid calls, so it costs the full hold
             body = {"status": "infra_error", "answer": "", "error": f"{type(exc).__name__}: {exc}", "cost_usd": hold}
         row = {"setup": arm, "digest": self.meta["setups"][arm]["digest"], "question": qid, "repeat": rep, **body,
@@ -297,8 +298,9 @@ class Run:
             if job not in self.tried:
                 self.tried.add(job)
                 # Only our own failures stop a setup: a vendor's outage is asked again and, on the last attempt, is its
-                # miss, whether it comes in a burst or scattered.
-                ours = row["status"] == "infra_error" and not row.get("vendor_fault")
+                # miss, whether it comes in a burst or scattered. A request the API rejected (4xx) may be ours, so a
+                # run of them stops the setup too instead of asking every question three times.
+                ours = row["status"] == "infra_error" and (not row.get("vendor_fault") or row.get("request_rejected"))
                 streak = self.streak[arm] = self.streak.get(arm, 0) + 1 if ours else 0
                 if streak >= self.halt_after and arm not in self.broken:
                     self.broken[arm] = row["error"]
@@ -536,7 +538,11 @@ def main(argv: list[str] | None = None) -> int:
     show(board)
     print(f"runs/{meta['id']}: answers.jsonl, judged/1.jsonl, board.json" + (", latency.md" if meta.get("latency") else ""))
     if stopped and left:
-        print(f"stopped with {left} answers owed: {stopped}. Fix that, then run the same command again to resume.")
+        if run.window_closed():
+            print(f"stopped with {left} answers owed: {stopped}. The run's window is over, so they cannot be asked in it.")
+        else:
+            print(f"stopped with {left} answers owed: {stopped}. Fix that, then run the same command again within the"
+                  f" window, or with --run {meta['id']}, to resume.")
         return 2
     return 0
 
