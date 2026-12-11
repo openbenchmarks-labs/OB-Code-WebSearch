@@ -239,7 +239,8 @@ def _canned(question: dict, setup: str) -> dict:
             "facts": CANNED_FACTS,
         }
     right = question["retrieval_key"]["accepted"][0]
-    call = {"method": right["method"], "path": right["address"], "operation": right.get("soap") or "", "fields": []}
+    call = {"method": right["method"], "path": right["address"], "operation": right.get("soap") or "",
+            "fields": list(right.get("fields") or [])}
     if roll >= CANNED_PASS_PERCENT.get(setup, 70):
         call["path"] = right["address"].split("?")[0].rstrip("/") + "/settings"
         call["operation"] = "Get_Settings" if call["operation"] else ""
