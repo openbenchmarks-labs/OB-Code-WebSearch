@@ -90,6 +90,7 @@ class LlmTurn:
     prompt_tokens: int
     completion_tokens: int
     tool_names: list[str] = field(default_factory=list)
+    ok: bool = True  # False when the model call raised: its time is not a model turn's
 
 
 @dataclass
@@ -152,7 +153,7 @@ def run_agent(
             llm_ms = int((time.perf_counter() - llm_started) * 1000)
             run.llm_ms += llm_ms
             run.error = f"{type(exc).__name__}: {exc}"
-            run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0))
+            run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0, ok=False))
             return None
         llm_ms = int((time.perf_counter() - llm_started) * 1000)
         prompt_tokens, completion_tokens, cached_tokens, write_30m, write_12h = _usage(response)
@@ -409,8 +410,9 @@ def _run_fetch(
     }
     if error:
         fetch_result["error"] = f"fetch failed ({hop.failure_class}, HTTP {hop.http_status})"
-        # One page the fetch API could not serve is like any other page it could not read: the model sees the error
-        # and goes on. Only a search outage stops the attempt and, on the last one, counts as the vendor's miss.
+        # One page the fetch API could not serve, for its own outage too, is like any other page it could not read: the
+        # model sees the error and goes on. A fetch failure of ours (our key, network, credit or rate limit) stops the
+        # attempt, which the runner asks again, as a search failure of ours does.
         if hop.failure_class in UNSCORED_FAILURES - VENDOR_FAULTS:
             run.error = error
     conversation.append(_tool_output(call, fetch_result))

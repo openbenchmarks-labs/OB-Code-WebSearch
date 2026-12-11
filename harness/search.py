@@ -61,6 +61,8 @@ PARALLEL_SEARCH_URL = "https://api.parallel.ai/v1/search"
 PARALLEL_EXTRACT_URL = "https://api.parallel.ai/v1/extract"
 FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
 FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
+# A scrape that returned a document without text: Firecrawl bills it (docs.firecrawl.dev/billing, read 10 Dec 2026).
+NO_DOCUMENT_TEXT = "scrape returned no markdown"
 EXA_SEARCH_URL = "https://api.exa.ai/search"
 EXA_CONTENTS_URL = "https://api.exa.ai/contents"
 LINKUP_SEARCH_URL = "https://api.linkup.so/v1/search"
@@ -1428,7 +1430,7 @@ def parse_firecrawl_scrape(
     meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
     content = str(data.get("markdown") or data.get("content") or "")
     if not content:
-        raise RuntimeError(f"{url}: scrape returned no markdown")
+        raise RuntimeError(f"{url}: {NO_DOCUMENT_TEXT}")
     return {
         "url": str(meta.get("sourceURL") or meta.get("url") or data.get("url") or url),
         "title": str(meta.get("title") or data.get("title") or ""),

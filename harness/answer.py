@@ -291,10 +291,11 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     sent = [call for call in run.searches if call.request_attempted]
     pricing = price(ARMS[setup][0])
     billed = sum(1 for call in sent if not call.error and (call.n_hits or pricing.get("bills_empty")))
-    # A fetch the vendor answered (HTTP 2xx) with no usable page is still billed where the vendor bills every document
-    # it returns (`fetch_bills_empty`).
+    # A fetch the vendor answered (HTTP 2xx) with a document but no text in it is still billed where the vendor bills
+    # every document it returns (`fetch_bills_empty`); a 2xx reporting failure, or no document, is not.
     fetched = sum(1 for call in run.fetches if call.request_attempted and (
-        not call.error or (pricing.get("fetch_bills_empty") and 200 <= (call.http_status or 0) < 300)))
+        not call.error or (pricing.get("fetch_bills_empty") and 200 <= (call.http_status or 0) < 300
+                           and str(call.error).endswith(vendors.NO_DOCUMENT_TEXT))))
     per_mtok = CONFIG["usd_per_mtok"]
     vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
     cached, write_30m, write_12h = run.llm_cached_prompt_tokens, run.llm_cache_write_30m_tokens, run.llm_cache_write_12h_tokens
@@ -320,6 +321,7 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     fault = bool(run.error) and any(
         call.error == run.error and call.failure_class in vendors.VENDOR_FAULTS for call in [*run.searches, *run.fetches])
     error = run.error
+    rejected = False
     if run.error:
         status = "infra_error"
     elif sent and all(call.error for call in sent):
@@ -339,6 +341,7 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "error": error,
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
+        **({"request_rejected": True} if rejected else {}),
         # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
         # only per question; a call whose request never went out has no vendor time
         "calls": {
@@ -348,7 +351,7 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
             "fetch": [{"ms": c.latency_ms, "ok": not c.error,
                        **({"failure_class": c.failure_class, "http_status": c.http_status} if c.error else {})}
                       for c in run.fetches if c.request_attempted],
-            "turn_ms": [t.latency_ms for t in run.llm_turns],
+            "turn_ms": [t.latency_ms for t in run.llm_turns if t.ok],
         },
         **({"vendor_fault": True} if fault else {}),
     }
