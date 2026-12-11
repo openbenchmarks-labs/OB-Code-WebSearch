@@ -102,6 +102,11 @@ LOCAL_NETWORK = ("NameResolutionError", "Failed to resolve", "nodename nor servn
 OUR_PARSER_CRASHES = ("AttributeError:", "KeyError:", "TypeError:", "IndexError:")
 DEFAULT_MAX_RESULTS = 8
 DEFAULT_MAX_FETCH_CHARS = 16000
+# Firecrawl bills a PDF 1 credit per parsed page, cache hits too ("billing based on the number of pages (1 credit per
+# page)", docs.firecrawl.dev/api-reference/endpoint/scrape, `parsers`, read 11 Dec 2026). The SAP reference PDFs of the
+# 17 Nov run hold 1,471 to 1,536 markdown characters a page, so the 16,000 characters the model sees are the first 10.4
+# to 10.9 pages; pages past 11 were billed (3,236 credits for one fetch) and never read.
+FIRECRAWL_PDF_MAX_PAGES = 11
 FETCH_TIMEOUT_S = 90
 # One search timeout for every lane: the largest any release lane used (Firecrawl, Nimble, Parallel basic).
 SEARCH_TIMEOUT_S = 60
@@ -421,7 +426,7 @@ class FirecrawlSearch(IntentTool):
         )
         return parse_firecrawl_hits(payload, max_results=max_results)
 
-    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, Any]:
         del objective
         key = os.environ.get("FIRECRAWL_API_KEY")
         if not key:
@@ -430,7 +435,9 @@ class FirecrawlSearch(IntentTool):
             "POST",
             FIRECRAWL_SCRAPE_URL,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json_body={"url": url, "formats": ["markdown"]},
+            # `parsers` replaces the default list, so image OCR, on by default, is named too.
+            json_body={"url": url, "formats": ["markdown"],
+                       "parsers": [{"type": "pdf", "maxPages": FIRECRAWL_PDF_MAX_PAGES}, "image"]},
             timeout=FETCH_TIMEOUT_S,
         )
         return parse_firecrawl_scrape(payload, url=url)
@@ -1449,7 +1456,7 @@ def parse_firecrawl_scrape(
     *,
     url: str,
     max_chars: int = DEFAULT_MAX_FETCH_CHARS,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     if isinstance(payload, dict) and payload.get("success") is False:
         raise RuntimeError(str(payload.get("error") or "scrape failed"))
     data = payload.get("data") if isinstance(payload, dict) else payload
@@ -1463,6 +1470,8 @@ def parse_firecrawl_scrape(
         "url": str(meta.get("sourceURL") or meta.get("url") or data.get("url") or url),
         "title": str(meta.get("title") or data.get("title") or ""),
         "content": content[:max_chars],
+        # what the scrape cost: Firecrawl's own count (a parsed PDF page is a credit), 1 when the reply has none
+        "credits": int(meta.get("creditsUsed") or 1),
     }
 
 

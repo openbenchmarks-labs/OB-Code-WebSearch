@@ -82,6 +82,7 @@ class FetchCall:
     http_status: int | None
     failure_class: str | None
     request_attempted: bool
+    credits: int = 1  # what the vendor billed for it, in its own units, where its reply says (Firecrawl creditsUsed)
 
 
 @dataclass
@@ -401,6 +402,7 @@ def _run_fetch(
         http_status=meta.get("http_status"),
         failure_class=classify_failure(meta, error),
         request_attempted=bool(meta.get("request")),
+        credits=int(page.get("credits") or 1),
     )
     run.fetches.append(hop)
     fetch_result: dict[str, Any] = {

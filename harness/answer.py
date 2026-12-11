@@ -292,8 +292,9 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     pricing = price(ARMS[setup][0])
     billed = sum(1 for call in sent if not call.error and (call.n_hits or pricing.get("bills_empty")))
     # A fetch the vendor answered (HTTP 2xx) with a document but no text in it is still billed where the vendor bills
-    # every document it returns (`fetch_bills_empty`); a 2xx reporting failure, or no document, is not.
-    fetched = sum(1 for call in run.fetches if call.request_attempted and (
+    # every document it returns (`fetch_bills_empty`); a 2xx reporting failure, or no document, is not. A fetch costs
+    # `fetch_usd` per credit the vendor reports for it (a Firecrawl PDF is a credit per parsed page), else one.
+    fetched = sum(call.credits for call in run.fetches if call.request_attempted and (
         not call.error or (pricing.get("fetch_bills_empty") and 200 <= (call.http_status or 0) < 300
                            and str(call.error).endswith(vendors.NO_DOCUMENT_TEXT))))
     per_mtok = CONFIG["usd_per_mtok"]
@@ -348,7 +349,7 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
             "search": [{"ms": c.latency_ms, "ok": not c.error, "queries": c.n_queries, "query": c.query,
                         **({"failure_class": c.failure_class, "http_status": c.http_status} if c.error else {})}
                        for c in run.searches if c.request_attempted],
-            "fetch": [{"ms": c.latency_ms, "ok": not c.error,
+            "fetch": [{"ms": c.latency_ms, "ok": not c.error, "credits": c.credits,
                        **({"failure_class": c.failure_class, "http_status": c.http_status} if c.error else {})}
                       for c in run.fetches if c.request_attempted],
             "turn_ms": [t.latency_ms for t in run.llm_turns if t.ok],
