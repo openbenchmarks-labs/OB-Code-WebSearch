@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
@@ -1016,6 +1017,32 @@ class FirecrawlDomains(FirecrawlSearch):
     site_lift: SiteLift = True
 
 
+class StartLimit:
+    """At most `calls` request starts in any rolling `per_s` seconds, shared by every thread of the process. A start
+    over the limit blocks until the oldest start leaves the window."""
+
+    def __init__(self, calls: int, per_s: float) -> None:
+        self.calls, self.per_s = calls, per_s
+        self.starts: deque[float] = deque()
+        self.cond = threading.Condition()
+
+    def acquire(self) -> None:
+        with self.cond:
+            while True:
+                now = time.monotonic()
+                while self.starts and now - self.starts[0] >= self.per_s:
+                    self.starts.popleft()
+                if len(self.starts) < self.calls:
+                    self.starts.append(now)
+                    return
+                self.cond.wait(self.per_s - (now - self.starts[0]))
+
+
+# Our TinyFish key's plan allows 30 searches a minute (`x-ratelimit-limit: 30` on its replies); on 7 Dec both 429s fell
+# in the only two minutes with 31 searches. 25 leaves room between when we start a call and when TinyFish counts it.
+TINYFISH_SEARCH_STARTS = StartLimit(25, 60.0)
+
+
 class TinyfishSearch(IntentTool):
     """TinyFish Search + Fetch.
 
@@ -1051,6 +1078,7 @@ class TinyfishSearch(IntentTool):
         params: dict[str, Any] = {"query": sent, **({"purpose": purpose[:2000]} if purpose else {})}
         if include_domains:
             params["include_domains"] = ",".join(include_domains)
+        TINYFISH_SEARCH_STARTS.acquire()
         payload, _ = vendor_call(
             self,
             "GET",
