@@ -7,10 +7,12 @@
 
 report: for each arm of the given run folders (times-only runs, `harness.run --latency N`), true medians of each
 search call's HTTP time (calls that returned, connection setup left out) with its p90, each fetch call's, each model
-turn's, and each finished answer's time (asked to ended) with its mean beside it; writes latency.json and latency.md.
+turn's, and each finished answer's time (asked to ended) with its mean beside it; writes latency.json and latency.md. A
+search whose query its provider already got earlier in those runs, from this arm, a sibling or an earlier try of the
+answer, is counted as a repeat and left out of the search medians: a vendor can answer a repeat from its cache.
 
 replay: the search API pass finance runs (main-bench scripts/finance/search/latency_pass.py). Each setup resends its own
-first N search calls from earlier answers (`calls.search[].query`) with no model and no judge, one call in flight across
+first N distinct search queries from earlier answers (`calls.search[].query`) with no model and no judge, one call in flight across
 the pass: round-robin over setups, rotating who goes first each round, a provider's sibling setups reaching a given query
 N/S rounds apart, one untimed warm-up search per setup, kept-open connections with connection setup left out. Each call
 is appended to calls.jsonl as it returns, so --resume continues; each call is held and settled in runs/spend.jsonl under
@@ -57,21 +59,59 @@ def current_rows(run_dir: Path) -> list[dict]:
     return list(latest.values())
 
 
+def provider(arm: str) -> str:
+    """The API an arm's searches go to, named as sibling_offsets groups setups: its setup's name before the first
+    underscore, so both modes of a setup and its settings arms (exa_fast, exa_instant) share one."""
+    setup = hook.ARMS[arm][0] if arm in hook.ARMS else arm.split("+")[0]
+    return setup.split("_")[0]
+
+
+def repeat_searches(run_dirs: list[Path]) -> set[tuple]:
+    """(setup, question, repeat, asked_at, call index) of each search whose query its provider already got earlier in
+    these runs: from this arm, from a sibling arm, or from an earlier try of the same answer. Every row of
+    answers.jsonl counts as a send, the tries the run asked again too."""
+    from .run import read_rows
+
+    sends = []
+    for d in run_dirs:
+        for r in read_rows(d / "answers.jsonl"):
+            for i, c in enumerate((r.get("calls") or {}).get("search") or []):
+                if c.get("query"):
+                    sends.append((r["asked_at"], i, provider(r["setup"]), c["query"],
+                                  (r["setup"], r["question"], r["repeat"], r["asked_at"], i)))
+    seen: set[tuple[str, str]] = set()
+    repeats = set()
+    for _, _, api, query, key in sorted(sends, key=lambda s: s[:2]):
+        if (api, query) in seen:
+            repeats.add(key)
+        seen.add((api, query))
+    return repeats
+
+
 def summarize(run_dirs: list[Path]) -> list[dict]:
     by_arm: dict[str, list[dict]] = defaultdict(list)
     for d in run_dirs:
         for r in current_rows(d):
             by_arm[r["setup"]].append(r)
+    repeats = repeat_searches(run_dirs)
     out = []
     for arm, rows in by_arm.items():
         calls = [r.get("calls") or {} for r in rows]
-        search = [c["ms"] for cs in calls for c in cs.get("search") or [] if c["ok"]]
+        search, repeated = [], 0
+        for r in rows:
+            for i, c in enumerate((r.get("calls") or {}).get("search") or []):
+                if not c["ok"]:
+                    continue
+                if (r["setup"], r["question"], r["repeat"], r["asked_at"], i) in repeats:
+                    repeated += 1
+                else:
+                    search.append(c["ms"])
         fetch = [c["ms"] for cs in calls for c in cs.get("fetch") or [] if c["ok"]]
         turns = [ms for cs in calls for ms in cs.get("turn_ms") or []]
         times = [(datetime.fromisoformat(r["ended"]) - datetime.fromisoformat(r["asked_at"])).total_seconds()
                  for r in rows if r["status"] in FINISHED]
         out.append({"setup": arm, "answers": len(rows), "finished": len(times),
-                    "search_calls": len(search), "search_median_ms": _median(search), "search_p90_ms": pct(search, 0.9),
+                    "search_calls": len(search), "search_repeats": repeated, "search_median_ms": _median(search), "search_p90_ms": pct(search, 0.9),
                     "fetch_calls": len(fetch), "fetch_median_ms": _median(fetch),
                     "turns": len(turns), "turn_median_ms": _median(turns),
                     "question_median_s": _median(times),
@@ -94,26 +134,31 @@ def write_report(run_dirs: list[Path], out_dir: Path) -> Path:
     lines = ["# WSCA latency, one call in flight", "",
              ("Each setup ran on its own, one question at a time. True medians. A search or fetch call's time is its "
               "HTTP time on a kept-open connection, without our connection setup, for calls that returned; a model "
-              "turn's is the model call; a question's is asked to ended, for answers that finished."), "",
+              "turn's is the model call; a question's is asked to ended, for answers that finished. A search whose "
+              "query its provider already got earlier in these runs, from this setup or a sibling, is a repeat: "
+              "counted, and left out of the search columns, since a vendor can answer it from its cache."), "",
              ("| Setup | Median per question (s) | Mean per question (s) | Median search call (ms) | p90 search call (ms) "
-              "| Median fetch call (ms) | Median model turn (ms) | Search calls | Answers |"),
-             "|---|---|---|---|---|---|---|---|---|"]
+              "| Median fetch call (ms) | Median model turn (ms) | Search calls | Repeats | Answers |"),
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for st in stats:
         lines.append(f"| {st['setup']} | {s(st['question_median_s'])} | {s(st['question_mean_s'])} | "
                      f"{ms(st['search_median_ms'])} | {ms(st['search_p90_ms'])} | {ms(st['fetch_median_ms'])} | "
-                     f"{ms(st['turn_median_ms'])} | {st['search_calls']} | {st['finished']} of {st['answers']} |")
+                     f"{ms(st['turn_median_ms'])} | {st['search_calls']} | {st['search_repeats']} | "
+                     f"{st['finished']} of {st['answers']} |")
     path = out_dir / "latency.md"
     path.write_text("\n".join(lines) + "\n")
     return path
 
 
 def load_own(sources: list[Path], setups: list[str] | None, n: int) -> tuple[dict[str, list[str]], str]:
-    """Each setup's first n search queries in the source answer files (file order, then each answer's call order), and
-    when the newest answer they come from ended."""
+    """Each setup's first n distinct search queries in the source answer files (file order, then each answer's call
+    order), and when the newest answer that sent one of them ended. A query is taken once: both modes of a setup, a
+    repeated question and an answer asked again often send the same one, and its second send in the pass could come
+    from the vendor's cache."""
     from .run import read_rows
 
     own: dict[str, list[str]] = {}
-    newest = ""
+    last_sent: dict[tuple[str, str], str] = {}
     for path in sources:
         for r in read_rows(path):
             setup = hook.ARMS[r["setup"]][0]
@@ -121,9 +166,15 @@ def load_own(sources: list[Path], setups: list[str] | None, n: int) -> tuple[dic
                 continue
             queries = own.setdefault(setup, [])
             for c in (r.get("calls") or {}).get("search") or []:
-                if c.get("query") and len(queries) < n:
-                    queries.append(c["query"])
-                    newest = max(newest, r["ended"])
+                query = c.get("query")
+                if not query:
+                    continue
+                if (setup, query) in last_sent:
+                    last_sent[(setup, query)] = max(last_sent[(setup, query)], r["ended"])
+                elif len(queries) < n:
+                    queries.append(query)
+                    last_sent[(setup, query)] = r["ended"]
+    newest = max(last_sent.values(), default="")
     own = {s: q for s, q in own.items() if q}
     if short := {s: len(q) for s, q in own.items() if len(q) < n}:
         raise SystemExit(f"fewer than {n} search queries in the source for {short}")
