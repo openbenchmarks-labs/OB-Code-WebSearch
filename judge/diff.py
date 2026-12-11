@@ -209,17 +209,121 @@ def format_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def evaluate_gate(
+    report: dict[str, Any],
+    *,
+    alpha: float = 0.05,
+    max_non_ok_rate: float = 0.10,
+    latency_ratio: float = 2.0,
+    cost_ratio: float = 1.5,
+) -> dict[str, Any]:
+    """Evaluate a run diff into a pre-publish release gate verdict (`pass`, `flag`, or `fail`)."""
+    failures: list[str] = []
+    flags: list[str] = []
+
+    if not report["same_set"]:
+        failures.append(f"dataset sha256 mismatch: {report['old_set_sha256']} -> {report['new_set_sha256']}")
+    if report["only_in_old"]:
+        flags.append(f"setups missing in new run: {', '.join(report['only_in_old'])}")
+    if report["only_in_new"]:
+        flags.append(f"new setups absent from old run: {', '.join(report['only_in_new'])}")
+
+    setup_gates: dict[str, Any] = {}
+    for arm, info in report["setups"].items():
+        arm_failures: list[str] = []
+        arm_flags: list[str] = []
+        new_rt = info["new_runtime"]
+        old_rt = info["old_runtime"]
+
+        non_ok = new_rt.get("non_ok_rate")
+        if non_ok is not None and non_ok > max_non_ok_rate:
+            arm_failures.append(f"non_ok_rate {non_ok:.1%} > {max_non_ok_rate:.1%}")
+
+        delta = info.get("delta")
+        p_val = info["sign_test"]["p"]
+        if delta is not None and delta < 0:
+            if p_val < alpha:
+                arm_failures.append(f"paired regression {delta:+.1%} (sign_test p={p_val:.4f} < {alpha})")
+            else:
+                arm_flags.append(f"paired accuracy drop {delta:+.1%} (p={p_val:.4f})")
+
+        if info.get("digest_changed"):
+            arm_flags.append("digest changed")
+        if info.get("missing_in_new"):
+            arm_flags.append(f"missing {len(info['missing_in_new'])} old question(s)")
+        if info.get("missing_in_old"):
+            arm_flags.append(f"added {len(info['missing_in_old'])} new question(s)")
+
+        old_ms, new_ms = old_rt.get("median_search_ms"), new_rt.get("median_search_ms")
+        if old_ms and new_ms is not None and new_ms / old_ms >= latency_ratio:
+            arm_flags.append(f"median_search_ms {old_ms} -> {new_ms} ({new_ms / old_ms:.2f}x)")
+
+        old_cost, new_cost = old_rt.get("mean_cost_usd"), new_rt.get("mean_cost_usd")
+        if old_cost and new_cost is not None and new_cost / old_cost >= cost_ratio:
+            arm_flags.append(f"mean_cost_usd {old_cost} -> {new_cost} ({new_cost / old_cost:.2f}x)")
+
+        arm_verdict = "fail" if arm_failures else ("flag" if arm_flags else "pass")
+        failures.extend(f"{arm}: {reason}" for reason in arm_failures)
+        flags.extend(f"{arm}: {reason}" for reason in arm_flags)
+        setup_gates[arm] = {
+            "verdict": arm_verdict,
+            "reasons": arm_failures + arm_flags,
+            "digest_changed": info["digest_changed"],
+            "delta": delta,
+            "sign_test_p": p_val,
+            "non_ok_rate": non_ok,
+            "median_search_ms": {"old": old_ms, "new": new_ms},
+            "mean_cost_usd": {"old": old_cost, "new": new_cost},
+        }
+
+    verdict = "fail" if failures else ("flag" if flags else "pass")
+    return {
+        "verdict": verdict,
+        "old_run": report["old_run"],
+        "new_run": report["new_run"],
+        "same_set": report["same_set"],
+        "thresholds": {
+            "alpha": alpha,
+            "max_non_ok_rate": max_non_ok_rate,
+            "latency_ratio": latency_ratio,
+            "cost_ratio": cost_ratio,
+        },
+        "failures": failures,
+        "flags": flags,
+        "setups": setup_gates,
+    }
+
+
+def format_gate_report(gate: dict[str, Any]) -> str:
+    lines = [
+        f"Release gate [{gate['verdict'].upper()}]: {gate['old_run']} -> {gate['new_run']} (same_set={gate['same_set']})",
+    ]
+    for arm, info in gate["setups"].items():
+        reasons = "; ".join(info["reasons"]) if info["reasons"] else "ok"
+        lines.append(f"  {arm:<24} {info['verdict'].upper():<5} {reasons}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old_run", type=Path, help="Older run directory (e.g. runs/<old-id>).")
     parser.add_argument("new_run", type=Path, help="Newer run directory (e.g. runs/<new-id>).")
-    parser.add_argument("--json", action="store_true", help="Print full structured diff as JSON.")
+    parser.add_argument("--json", action="store_true", help="Print full structured diff (or gate) as JSON.")
+    parser.add_argument("--gate", action="store_true", help="Evaluate a pass/flag/fail pre-publish release gate.")
+    parser.add_argument("--gate-out", type=Path, help="Write release_gate.json to this path (implies --gate).")
     args = parser.parse_args(argv)
     try:
         report = diff_runs(args.old_run, args.new_run)
     except DiffInputError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.gate or args.gate_out is not None:
+        gate = evaluate_gate(report)
+        if args.gate_out is not None:
+            args.gate_out.parent.mkdir(parents=True, exist_ok=True)
+            args.gate_out.write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(gate, indent=2) if args.json else format_gate_report(gate))
+        return 1 if gate["verdict"] == "fail" else 0
     print(json.dumps(report, indent=2) if args.json else format_report(report))
     return 0
 

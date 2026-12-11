@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from judge.diff import DiffInputError, diff_runs, format_report, main
+from judge.diff import DiffInputError, diff_runs, evaluate_gate, format_gate_report, format_report, main
 
 
 def _write_run(
@@ -147,6 +147,61 @@ class DiffTests(unittest.TestCase):
             (bad_dir / "judged" / "1.jsonl").write_text("{bad json\n", encoding="utf-8")
             with self.assertRaisesRegex(DiffInputError, "malformed JSONL"):
                 diff_runs(valid_dir, bad_dir)
+
+    def test_release_gate_verdicts_and_output_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qs = [f"q{i}" for i in range(1, 9)]
+            base_answers = [
+                {
+                    "setup": "exa_fast",
+                    "digest": "dig-1",
+                    "question": q,
+                    "repeat": 0,
+                    "status": "ok",
+                    "cost_usd": 0.04,
+                    "facts": {"search_ms": 500},
+                }
+                for q in qs
+            ]
+            base_judged = [{"setup": "exa_fast", "question": q, "repeat": 0, "passed": True} for q in qs]
+            old_dir = _write_run(root, "old", setups={"exa_fast": "dig-1"}, answers=base_answers, judged=base_judged)
+            pass_dir = _write_run(root, "pass", setups={"exa_fast": "dig-1"}, answers=base_answers, judged=base_judged)
+
+            gate_path = root / "out" / "release_gate.json"
+            self.assertEqual(main([str(old_dir), str(pass_dir), "--gate-out", str(gate_path)]), 0)
+            gate_pass = json.loads(gate_path.read_text(encoding="utf-8"))
+            self.assertEqual(gate_pass["verdict"], "pass")
+            self.assertEqual(gate_pass["failures"], [])
+            self.assertEqual(gate_pass["flags"], [])
+
+            flag_answers = [{**row, "digest": "dig-2", "facts": {"search_ms": 1100}} for row in base_answers]
+            flag_dir = _write_run(root, "flag", setups={"exa_fast": "dig-2"}, answers=flag_answers, judged=base_judged)
+            gate_flag = evaluate_gate(diff_runs(old_dir, flag_dir))
+            self.assertEqual(gate_flag["verdict"], "flag")
+            self.assertIn("exa_fast: digest changed", gate_flag["flags"])
+            self.assertIn("FLAG", format_gate_report(gate_flag))
+            self.assertEqual(main([str(old_dir), str(flag_dir), "--gate"]), 0)
+
+            fail_answers = [
+                {
+                    **row,
+                    "status": "vendor_error" if row["question"] in {"q1", "q2"} else "ok",
+                    "facts": {"search_ms": 1200},
+                }
+                for row in base_answers
+            ]
+            fail_judged = [
+                {"setup": "exa_fast", "question": q, "repeat": 0, "passed": q not in {"q1", "q2", "q3", "q4", "q5", "q6"}}
+                for q in qs
+            ]
+            fail_dir = _write_run(root, "fail", setups={"exa_fast": "dig-1"}, answers=fail_answers, judged=fail_judged)
+            self.assertEqual(main([str(old_dir), str(fail_dir), "--gate", "--json"]), 1)
+            gate_fail = evaluate_gate(diff_runs(old_dir, fail_dir))
+            self.assertEqual(gate_fail["verdict"], "fail")
+            self.assertEqual(gate_fail["setups"]["exa_fast"]["verdict"], "fail")
+            self.assertTrue(any("non_ok_rate" in r for r in gate_fail["failures"]))
+            self.assertTrue(any("paired regression" in r for r in gate_fail["failures"]))
 
 
 if __name__ == "__main__":
