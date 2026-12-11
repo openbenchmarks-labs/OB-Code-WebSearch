@@ -30,6 +30,8 @@ CANNED_FACTS = {
     "search_ms": 0,
     "fetch_ms": 0,
     "input_tokens": 0,
+    "cached_input_tokens": 0,
+    "cache_write_tokens": 0,
     "output_tokens": 0,
 }
 PROBE_QUERY = "probe: Workday Get_Workers SOAP operation"
@@ -293,7 +295,12 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
     per_mtok = CONFIG["usd_per_mtok"]
     vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
-    llm_cost = (run.llm_prompt_tokens * per_mtok["input"] + run.llm_completion_tokens * per_mtok["output"]) / 1e6
+    cached = run.llm_cached_prompt_tokens
+    write_30m, write_12h = run.llm_cache_write_30m_tokens, run.llm_cache_write_12h_tokens
+    plain = run.llm_prompt_tokens - cached - write_30m - write_12h
+    llm_cost = (plain * per_mtok["input"] + cached * per_mtok["cached_input"]
+                + write_30m * per_mtok["cache_write_30m"] + write_12h * per_mtok["cache_write_12h"]
+                + run.llm_completion_tokens * per_mtok["output"]) / 1e6
     cost_facts = {
         "llm_cost_usd": round(llm_cost, 6),
         "vendor_cost_usd": round(vendor_cost, 6),
@@ -301,6 +308,8 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         "search_ms": sum(call.latency_ms for call in run.searches),
         "fetch_ms": sum(call.latency_ms for call in run.fetches),
         "input_tokens": run.llm_prompt_tokens,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": write_30m + write_12h,
         "output_tokens": run.llm_completion_tokens,
     }
     # run.error is set by a model failure or cut-off reply, or by a search failure the harness leaves unscored (search.py

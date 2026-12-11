@@ -100,6 +100,9 @@ class AgentRun:
     llm_turns: list[LlmTurn] = field(default_factory=list)
     llm_ms: int = 0
     llm_prompt_tokens: int = 0
+    llm_cached_prompt_tokens: int = 0
+    llm_cache_write_30m_tokens: int = 0
+    llm_cache_write_12h_tokens: int = 0
     llm_completion_tokens: int = 0
     error: str | None = None
 
@@ -152,9 +155,12 @@ def run_agent(
             run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0))
             return None
         llm_ms = int((time.perf_counter() - llm_started) * 1000)
-        prompt_tokens, completion_tokens = _usage(response)
+        prompt_tokens, completion_tokens, cached_tokens, write_30m, write_12h = _usage(response)
         run.llm_ms += llm_ms
         run.llm_prompt_tokens += prompt_tokens
+        run.llm_cached_prompt_tokens += cached_tokens
+        run.llm_cache_write_30m_tokens += write_30m
+        run.llm_cache_write_12h_tokens += write_12h
         run.llm_completion_tokens += completion_tokens
         run.llm_turns.append(
             LlmTurn(
@@ -464,10 +470,17 @@ def _tool_output(call: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function_call_output", "call_id": _call_id(call), "output": json.dumps(payload, ensure_ascii=False)}
 
 
-def _usage(response: Any) -> tuple[int, int]:
+def _usage(response: Any) -> tuple[int, int, int, int, int]:
+    def read(data: Any, name: str) -> Any:
+        return data.get(name) if isinstance(data, dict) else getattr(data, name, None)
+
     usage = getattr(response, "usage", None)
-    if usage is None:
-        return 0, 0
-    if isinstance(usage, dict):
-        return int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
-    return int(getattr(usage, "input_tokens", 0) or 0), int(getattr(usage, "output_tokens", 0) or 0)
+    details = read(usage, "input_tokens_details")
+    split = read(details, "cache_write_tokens_details")
+    write_12h = int(read(split, "ttl_12h_tokens") or 0)
+    write_30m = read(split, "ttl_30m_tokens")
+    # With no lifetime split, writes use the default 30-minute rate.
+    if write_30m is None:
+        write_30m = max(0, int(read(details, "cache_write_tokens") or 0) - write_12h)
+    return (int(read(usage, "input_tokens") or 0), int(read(usage, "output_tokens") or 0),
+            int(read(details, "cached_tokens") or 0), int(write_30m), write_12h)
