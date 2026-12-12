@@ -2055,6 +2055,11 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
         kind = re.search(r"""['"]type['"]:\s*['"](target_error|api_error)['"]""", str(meta.get("error_body") or ""))
         if kind:
             return "provider_http" if kind.group(1) == "target_error" else "vendor_server"
+    # Exa answers a query its content policy refuses with a 403 tagged PROHIBITED_CONTENT or CONTENT_FILTER_ERROR
+    # (exa.ai/docs/admin/error-codes, Common error tags): Exa's refusal of the query, not our key.
+    if (status == 403 and meta.get("endpoint") == EXA_SEARCH_URL
+            and re.search(r"PROHIBITED_CONTENT|CONTENT_FILTER_ERROR", str(meta.get("error_body") or ""))):
+        return "provider_http"
     # Firecrawl refuses some sites with a 403 whose body says so ("we do not support this site"); the key that got it
     # serves every other call, so the refusal is Firecrawl's, not our key's.
     if (status == 403 and meta.get("endpoint") == FIRECRAWL_SCRAPE_URL
