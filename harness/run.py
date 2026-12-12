@@ -86,7 +86,7 @@ def repair(path: Path) -> None:
     """Cut a last row a crash left without its newline, so the next row starts on a line of its own."""
     data = path.read_bytes() if path.is_file() else b""
     if data and not data.endswith(b"\n"):
-        print(f"note: {path.name} ended in a row cut off by a crash; it is dropped (an answer is asked again)")
+        print(f"note: {path.name} ended in a row cut off by a crash; that row is dropped")
         with path.open("r+b") as f:
             f.truncate(data.rfind(b"\n") + 1)
 
@@ -215,6 +215,7 @@ class Run:
         self.streak: dict[str, int] = {}
         self.tried: set[tuple] = set()
         repair(self.dir / "answers.jsonl")
+        repair(self.dir / "traces.jsonl")
         self.tries: dict[tuple, int] = {}
         for r in self.answers():
             k = (r["setup"], r["question"], r["repeat"])
@@ -296,8 +297,10 @@ class Run:
         with self.write:
             append_row(self.dir / "answers.jsonl", row)
             if trace:
-                append_row(self.dir / "traces.jsonl",
-                           {"setup": arm, "question": qid, "repeat": rep, "asked_at": asked_at, "trace": trace})
+                # ASCII JSON: vendor text can hold a lone surrogate, which a UTF-8 file cannot take
+                with (self.dir / "traces.jsonl").open("a") as f:
+                    f.write(json.dumps({"setup": arm, "question": qid, "repeat": rep, "asked_at": asked_at,
+                                        "trace": trace}) + "\n")
             self.tries[job] = self.tries.get(job, 0) + 1
             if job not in self.tried:
                 self.tried.add(job)
