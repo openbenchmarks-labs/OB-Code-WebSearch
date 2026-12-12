@@ -72,6 +72,8 @@ class SearchCall:
     failure_class: str | None
     request_attempted: bool
     notices: list[dict[str, Any]]
+    # The vendor showed results but did not charge for them.
+    unbilled: bool = False
 
 
 @dataclass
@@ -337,6 +339,7 @@ def _run_search(
         failure_class=classify_failure(meta, error),
         request_attempted=bool(meta.get("request")),
         notices=meta.get("notices", []),
+        unbilled=bool(meta.get("unbilled")),
     )
     run.searches.append(hop)
     # Exa's own tool output leads with the notices, then the results: exa_py/tools.py:32-37. No lane is shown how many

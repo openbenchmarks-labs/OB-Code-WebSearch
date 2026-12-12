@@ -416,7 +416,12 @@ class FirecrawlSearch(IntentTool):
             json_body=body,
             timeout=SEARCH_TIMEOUT_S,
         )
-        return parse_firecrawl_hits(payload, max_results=max_results)
+        hits = parse_firecrawl_hits(payload, max_results=max_results)
+        # Firecrawl says what it charged: 2 credits for 8 web results, 0 when the only results are
+        # `data.additionalResults` (12 Dec 2026).
+        if hits and isinstance(payload, dict) and payload.get("creditsUsed") == 0:
+            self.last_meta = {**(self.last_meta or {}), "unbilled": True}
+        return hits
 
     def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
         del objective
@@ -1361,9 +1366,13 @@ def parse_parallel_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS)
 
 
 def parse_firecrawl_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+    """`data.web`, then `data.additionalResults`: the supplemental records (`url`, `title`, `summary`) Firecrawl's
+    search returns by default on standard plans, as ours is, and its own search tool shows (docs.firecrawl.dev/
+    api-reference/endpoint/search.md, Search Enrichment; firecrawl-mcp-server src/server.ts searchResult), up to
+    max_results like every vendor. A record whose url a web result already has is shown once, as the web result."""
     data = payload.get("data") if isinstance(payload, dict) else payload
     if isinstance(data, dict):
-        rows = data.get("web") or data.get("results") or []
+        rows = [*(data.get("web") or data.get("results") or []), *(data.get("additionalResults") or [])]
     elif isinstance(data, list):
         rows = data
     else:
@@ -1380,7 +1389,7 @@ def parse_firecrawl_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS
         if url in seen:
             continue
         seen.add(url)
-        snippet = item.get("description") or item.get("snippet") or item.get("markdown") or ""
+        snippet = item.get("description") or item.get("snippet") or item.get("markdown") or item.get("summary") or ""
         hits.append({
             "url": url,
             "title": str(item.get("title") or ""),
