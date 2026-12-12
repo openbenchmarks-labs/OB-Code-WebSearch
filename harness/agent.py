@@ -170,6 +170,7 @@ def run_agent(
             # A reply cut at max_output_tokens is our limit, not the vendor's miss: no score, and the answer is asked again.
             details = getattr(response, "incomplete_details", None)
             run.error = f"model reply incomplete: {getattr(details, 'reason', None) or details}"
+            _append_model_output(conversation, response)
             return None
         return response
 
