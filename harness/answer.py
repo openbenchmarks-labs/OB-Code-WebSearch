@@ -291,7 +291,8 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     )
     sent = [call for call in run.searches if call.request_attempted]
     pricing = price(ARMS[setup][0])
-    billed = sum(1 for call in sent if not call.error and (call.n_hits or pricing.get("bills_empty")))
+    billed = sum(1 for call in sent
+                 if not call.error and not call.unbilled and (call.n_hits or pricing.get("bills_empty")))
     fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
     per_mtok = CONFIG["usd_per_mtok"]
     vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
