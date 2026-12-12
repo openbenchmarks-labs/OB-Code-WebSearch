@@ -2016,14 +2016,23 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
         return "account_billing"
     if status in (432, 433) and meta.get("endpoint") == TAVILY_SEARCH_URL:
         return "account_billing"
-    # TinyFish documents 403 as an upstream Search denial, not a bad API key.
+    # TinyFish documents 403 as an upstream Search denial, not a bad API key, and 404 as "Search API is not
+    # available" (tinyfish-search-reference.md, Error Codes).
     if status == 403 and meta.get("endpoint", "").rstrip("/") == TINYFISH_SEARCH_URL:
         return "provider_http"
-    # Keenable: "If `query` was a URL, the target site may have blocked the fetch"
-    # (keenable-api-reference-search.md:296), code target_blocked, a target_error (keenable-errors.md, 403 section);
-    # other 403s are the key.
-    if (status == 403 and meta.get("endpoint") == KEENABLE_SEARCH_URL
-            and "target_blocked" in str(meta.get("error_body") or "")):
+    if status == 404 and meta.get("endpoint", "").rstrip("/") == TINYFISH_SEARCH_URL:
+        return "vendor_server"
+    # Keenable says to "Branch on `type`": a target_error is the page a URL query names failing (403 target_blocked,
+    # 404 page_not_found, 422 target_http_error), an api_error is Keenable's own failure (422 search_failed_upstream)
+    # (keenable-errors.md, Error types). The type, not the status, says whose failure it is.
+    if meta.get("endpoint") == KEENABLE_SEARCH_URL:
+        kind = re.search(r"""['"]type['"]:\s*['"](target_error|api_error)['"]""", str(meta.get("error_body") or ""))
+        if kind:
+            return "provider_http" if kind.group(1) == "target_error" else "vendor_server"
+    # Exa answers a query its content policy refuses with a 403 tagged PROHIBITED_CONTENT or CONTENT_FILTER_ERROR
+    # (exa.ai/docs/admin/error-codes, Common error tags): Exa's refusal of the query, not our key.
+    if (status == 403 and meta.get("endpoint") == EXA_SEARCH_URL
+            and re.search(r"PROHIBITED_CONTENT|CONTENT_FILTER_ERROR", str(meta.get("error_body") or ""))):
         return "provider_http"
     # Firecrawl refuses some sites with a 403 whose body says so ("we do not support this site"); the key that got it
     # serves every other call, so the refusal is Firecrawl's, not our key's.

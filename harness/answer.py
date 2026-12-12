@@ -309,8 +309,12 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     # answer's last attempt as the vendor's miss.
     fault = bool(run.error) and any(
         call.error == run.error and call.failure_class in vendors.VENDOR_FAULTS for call in [*run.searches, *run.fetches])
+    error = run.error
     if run.error:
         status = "infra_error"
+    elif sent and all(call.failure_class == "request_rejected" for call in sent):
+        # A rejected request may be ours; exhausting retries does not make it a vendor outage.
+        status, error = "infra_error", sent[-1].error
     elif sent and all(call.error for call in sent):
         status = "vendor_error"
     elif sent and all(not call.error and call.n_hits == 0 for call in sent):
@@ -320,7 +324,7 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     return {
         "answer": run.answer,
         "status": status,
-        "error": run.error,
+        "error": error,
         "cost_usd": round(llm_cost + vendor_cost, 6),
         "facts": cost_facts,
         # each call and model turn on its own, so a times-only run can report time per search call and per turn, not
