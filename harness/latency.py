@@ -168,7 +168,8 @@ def timed_call(backend, query: str) -> dict:
     meta = dict(after) if after is not None and after is not before else {}
     return {"status": "error" if error else "ok", "latency_ms": meta.get("http_ms"),
             "connect_ms": meta.get("connect_ms", 0), "http_status": meta.get("http_status"),
-            "n_hits": len(hits), "error": error[:300] if error else None, "sent": bool(meta.get("request"))}
+            "n_hits": len(hits), "error": error[:300] if error else None, "sent": bool(meta.get("request")),
+            "unbilled": bool(meta.get("unbilled"))}
 
 
 def summarize_calls(out_dir: Path, setups: list[str]) -> None:
@@ -263,7 +264,8 @@ def replay(a: argparse.Namespace) -> int:
         # the connection to the host stays open across them
         row = {"step": step, "setup": s, "query_index": qi, "query": own[s][qi], "sent_at": now(),
                **timed_call(vendors.get_backend(s), own[s][qi])}
-        billed = row["sent"] and row["status"] == "ok" and (row["n_hits"] or hook.price(s).get("bills_empty"))
+        billed = (row["sent"] and row["status"] == "ok" and not row["unbilled"]
+                  and (row["n_hits"] or hook.price(s).get("bills_empty")))
         row["cost_usd"] = price[s] if billed else 0.0
         ledger.settle(job, price[s], row["cost_usd"])
         append_row(calls_path, row)
