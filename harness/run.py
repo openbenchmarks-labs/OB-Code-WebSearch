@@ -14,7 +14,8 @@ setups one after another and each one question at a time after one untimed warm-
 is in flight; a board marked not publishable, because the scores of a sample are not the set's, and latency.md /
 latency.json (harness/latency.py) with each setup's median times per search call, fetch call, model turn and question.
 
-A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
+A run folder, runs/<id>/, holds run.json (the set, commit, the agent's model and token rates, and each arm's digest,
+price per search and per fetch with their sources, and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
 call's time and each model turn's), traces.jsonl (each live answer's messages, tool calls and the search results the
 model was shown, keyed like its answers.jsonl row), judged/1.jsonl (the grade of every
@@ -473,6 +474,21 @@ def latest_open(set_name: str, dry: bool, latency: int | None) -> str | None:
     return None
 
 
+
+def arm_pricing(setup: str, variant: str) -> dict:
+    """What an arm's searches (and page fetches) are charged at, from its tools/ pricing, with where each price was read:
+    `list_usd` per billed search, `bills_empty` (whether a search with no results is billed, as the vendor bills) and,
+    for a mode that fetches pages, `fetch_usd` per fetch. Platforms read it to show the price beside the search cost."""
+    p = hook.price(setup)
+    if not p.get("list_usd"):
+        return {}
+    keep = ("list_usd", "list_source", "basis", "date", "bills_empty", "bills_empty_source")
+    out = {k: str(p[k]) if k == "date" else p[k] for k in keep if k in p}     # YAML reads a date as a date
+    out["bills_empty"] = bool(p.get("bills_empty"))
+    if variant == "search_and_fetch" and p.get("fetch_usd") is not None:
+        out |= {k: p[k] for k in ("fetch_usd", "fetch_source") if k in p}
+    return out
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--set", required=True, choices=sorted(BENCH["sets"]))
@@ -529,6 +545,12 @@ def main(argv: list[str] | None = None) -> int:
             for arm, info in meta["setups"].items():
                 info |= {"setup": hook.ARMS[arm][0], "variant": hook.ARMS[arm][1],
                          "baseline": arm in BENCH["baselines"], "digest": hook.digest(arm)}
+                if pricing := arm_pricing(*hook.ARMS[arm]):
+                    info["pricing"] = pricing
+            # The prices the answers are costed at, so the run folder says what it charged: the agent's model and
+            # its token rates, and each arm's price per search (and per page fetch) above.
+            meta |= {"model": hook.CONFIG["model"], "effort": hook.CONFIG.get("effort"),
+                     "usd_per_mtok": hook.CONFIG["usd_per_mtok"]}
             (run_dir / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
             run = Run(meta["id"], meta, rows, scoring, a.dry)
             print(f"run {meta['id']}: {len(meta['setups'])} arms, {len(run.owed())} answers to ask")
