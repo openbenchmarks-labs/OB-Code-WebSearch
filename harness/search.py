@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
@@ -1014,6 +1015,29 @@ class FirecrawlDomains(FirecrawlSearch):
     site_lift: SiteLift = True
 
 
+class StartLimit:
+    def __init__(self, calls: int, per_s: float) -> None:
+        self.calls = calls
+        self.per_s = per_s
+        self.starts: deque[float] = deque()
+        self.cond = threading.Condition()
+
+    def acquire(self) -> None:
+        with self.cond:
+            while True:
+                now = time.monotonic()
+                while self.starts and now - self.starts[0] >= self.per_s:
+                    self.starts.popleft()
+                if len(self.starts) < self.calls:
+                    self.starts.append(now)
+                    return
+                self.cond.wait(self.per_s - (now - self.starts[0]))
+
+
+# TinyFish returns x-ratelimit-limit: 30. Leave room for calls arriving close together at the vendor.
+TINYFISH_SEARCH_STARTS = StartLimit(25, 60.0)
+
+
 class TinyfishSearch(IntentTool):
     """TinyFish Search + Fetch.
 
@@ -1933,6 +1957,8 @@ def vendor_request(
 ) -> tuple[Any, dict[str, Any]]:
     request = {"method": method, "url": url}
     session = session_for(url)
+    if url == TINYFISH_SEARCH_URL:
+        TINYFISH_SEARCH_STARTS.acquire()
     connect_before = connect_ms()
     started = time.perf_counter()
     try:

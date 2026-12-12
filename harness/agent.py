@@ -152,7 +152,6 @@ def run_agent(
             llm_ms = int((time.perf_counter() - llm_started) * 1000)
             run.llm_ms += llm_ms
             run.error = f"{type(exc).__name__}: {exc}"
-            run.llm_turns.append(LlmTurn(latency_ms=llm_ms, prompt_tokens=0, completion_tokens=0))
             return None
         llm_ms = int((time.perf_counter() - llm_started) * 1000)
         prompt_tokens, completion_tokens, cached_tokens, write_30m, write_12h = _usage(response)
