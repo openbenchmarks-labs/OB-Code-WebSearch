@@ -332,6 +332,10 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
             "turn_ms": [t.latency_ms for t in run.llm_turns],
         },
         **({"vendor_fault": True} if fault else {}),
+        # every message, tool call and tool result the model was sent and returned, in order; the encrypted reasoning
+        # only the model's API can read is left out
+        "trace": json.loads(json.dumps([{k: v for k, v in item.items() if k != "encrypted_content"}
+                                        if isinstance(item, dict) else item for item in run.transcript], default=str)),
     }
 
 

@@ -16,7 +16,8 @@ latency.json (harness/latency.py) with each setup's median times per search call
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
-call's time and each model turn's), judged/1.jsonl (the grade of every
+call's time and each model turn's), traces.jsonl (each live answer's messages, tool calls and the search results the
+model was shown, keyed like its answers.jsonl row), judged/1.jsonl (the grade of every
 current answer) and board.json (judge/board.py). runs/spend.jsonl is the benchmark's spend across every run: before a
 paid run its expected cost (`answer_usd.expected`) must fit `budget_usd` with what is already recorded, and `ob check
 spend` must pass where `ob` is installed; each paid answer then holds the most it can cost (the model's and the setup's
@@ -274,9 +275,10 @@ class Run:
         if self.ledger and not self.ledger.hold(jid, hold):
             self.stop(f"budget: the next answer would pass budget_usd ({self.ledger.line()})")
             return None
-        question, asked_at = self.rows[qid], now()
+        question, asked_at, trace = self.rows[qid], now(), None
         try:
             out = hook.answer(question, arm, dry=self.dry)
+            trace = out.get("trace")
             if out.get("status") not in STATUSES:
                 raise ValueError(f"answer returned status {out.get('status')!r}")
             fault = out["status"] == "infra_error" and bool(out.get("vendor_fault"))
@@ -293,6 +295,9 @@ class Run:
                 self.stop(f"{arm}: an answer cost ${row['cost_usd']:.2f}, above its ${hold:.2f} hold; fix the price")
         with self.write:
             append_row(self.dir / "answers.jsonl", row)
+            if trace:
+                append_row(self.dir / "traces.jsonl",
+                           {"setup": arm, "question": qid, "repeat": rep, "asked_at": asked_at, "trace": trace})
             self.tries[job] = self.tries.get(job, 0) + 1
             if job not in self.tried:
                 self.tried.add(job)
