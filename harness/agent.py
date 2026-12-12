@@ -105,6 +105,7 @@ class AgentRun:
     llm_cache_write_12h_tokens: int = 0
     llm_completion_tokens: int = 0
     error: str | None = None
+    transcript: list[dict[str, Any]] = field(default_factory=list)
 
 
 def run_agent(
@@ -131,6 +132,7 @@ def run_agent(
         {"role": "system", "content": system},
         {"role": "user", "content": question},
     ]
+    run.transcript = conversation
     tools = []
     if allow_search:
         tools.append(_search_tool(backend))
@@ -174,6 +176,7 @@ def run_agent(
             # A reply cut at max_output_tokens is our limit, not the vendor's miss: no score, and the answer is asked again.
             details = getattr(response, "incomplete_details", None)
             run.error = f"model reply incomplete: {getattr(details, 'reason', None) or details}"
+            _append_model_output(conversation, response)
             return None
         return response
 
@@ -187,6 +190,7 @@ def run_agent(
             return run
         calls = _function_calls(response)
         if not calls:
+            _append_model_output(conversation, response)
             run.answer = (getattr(response, "output_text", None) or "").strip()
             return run
         _append_model_output(conversation, response)
@@ -233,6 +237,7 @@ def run_agent(
     conversation.append({"role": "user", "content": TURNS_SPENT})
     response = ask(tools_off=True)
     if response is not None:
+        _append_model_output(conversation, response)
         run.answer = (getattr(response, "output_text", None) or "").strip()
     return run
 
