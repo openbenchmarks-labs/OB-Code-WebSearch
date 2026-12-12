@@ -30,7 +30,6 @@ setups:
       date: 2026-11-19
       answer_usd: {expected: 0.0288, max: 0.035, source: "28 Oct val run, 55 answers, 4.11 billed searches each", date: 2026-11-23}
   exa_lite:
-    excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only
     pricing:
       list_usd: 0.004
