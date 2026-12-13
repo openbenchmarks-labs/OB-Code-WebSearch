@@ -3,7 +3,7 @@ serves: Teams choosing a web search API as the search step of a coding agent tha
 win: The search API with which the agent scores highest on the ranked held-out questions with a request the ground truth accepts (each question scores the share of its scored runs that pass, three runs on the private set; the original group weighs 70% and the reserve group 30%), under the same model, budget, and day; no setup is called better than another when their 95% ranges overlap.
 sets:
   public: {path: data/questions.jsonl}
-  validation: {sha256: a42bec146a45c4a62da67b27034cbed1b58fa388f864dfa31dab779ce99cb4b4}
+  validation: {sha256: f6aae6c54f4987b0c93c77c6d14063daecf997311ed7869d451af9107ee275f5}
   private: {sha256: 8e199c817570682c5a6cce739f2ff5fcb01438d52d05e10487b7564194d8b574}
 question_id: task_id
 ranked_set: private
@@ -19,14 +19,15 @@ refresh_days: 30
 not_measured_max: 0.1
 judge_error_max: 0.05
 # The published method (lab.openbenchmarks.com/ob-code-websearch, Evaluation Metrics) for the validation and private sets.
-# Ranked: questions with an answer page that robots.txt opens to all nine crawler names. The validation (r9.17) and
-# private (r9.11) sets hold only those (decided by the OpenBenchmarks team on 11 Dec 2026); `apart` would run any other
-# question once, beside the ranking.
+# Ranked: questions with an answer page that robots.txt opens to all nine crawler names (decided by the OpenBenchmarks
+# team on 11 Dec 2026). The private set (r9.11) holds only those. The validation set is r9.16, the file partners get on
+# Hugging Face: 316 questions, 189 ranked (byte for byte the r9.17 file of the 12 Dec run) and 127 with crawler_open
+# false. `apart` repeats 0: closed questions are counted on the board and never run.
 # Weights: each group's pool times its share with an open answer page, normalised: 525 x 297/399 = 390.79 and
 # 380 x 141/316 = 169.56, so 0.6974 and 0.3026 (shown rounded as 70% and 30%).
 scoring:
   sets: {validation: 1, private: 3}
-  apart: {field: crawler_open, equals: false, repeats: 1}
+  apart: {field: crawler_open, equals: false, repeats: 0}
   groups: {field: question_group, weights: {first selection: 0.6974, extension: 0.3026}}
   bootstrap: {draws: 10000, seed: 20261117}
   attempts: 3
