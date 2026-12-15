@@ -3,7 +3,7 @@ serves: Teams choosing a web search API as the search step of a coding agent tha
 win: The search API with which the agent scores highest on the ranked held-out questions with a request the ground truth accepts (each question scores the share of its scored runs that pass, three runs on the private set; the original group weighs 70% and the reserve group 30%), under the same model, budget, and day; no setup is called better than another when their 95% ranges overlap.
 sets:
   public: {path: data/questions.jsonl}
-  validation: {sha256: f6aae6c54f4987b0c93c77c6d14063daecf997311ed7869d451af9107ee275f5}
+  validation: {sha256: 3fc1410d4c8d6b84f9aa85c666336dcb26b79a6fcbdb7032dffac2ab03fea3be}
   private: {sha256: 8e199c817570682c5a6cce739f2ff5fcb01438d52d05e10487b7564194d8b574}
 question_id: task_id
 ranked_set: private
@@ -20,9 +20,10 @@ not_measured_max: 0.1
 judge_error_max: 0.05
 # The published method (lab.openbenchmarks.com/ob-code-websearch, Evaluation Metrics) for the validation and private sets.
 # Ranked: questions with an answer page that robots.txt opens to all nine crawler names (decided by the OpenBenchmarks
-# team on 11 Dec 2026). The private set (r9.11) holds only those. The validation set is r9.16, the file partners get on
-# Hugging Face: 316 questions, 189 ranked (byte for byte the r9.17 file of the 12 Dec run) and 127 with crawler_open
-# false. `apart` repeats 0: closed questions are counted on the board and never run.
+# team on 11 Dec 2026). The private set (r9.11) holds only those. The validation set is r9.19, the file partners get on
+# Hugging Face: 314 questions, 187 ranked and 127 with crawler_open false (r9.16 less hard_ukg_retrieve_brazil_assignments
+# and hard_ukg_retrieve_group_schedule_statuses, with the hard_sn_activity_context_breakdowns key fixed; see the
+# dataset's CHANGES.md). `apart` repeats 0: closed questions are counted on the board and never run.
 # Weights: each group's pool times its share with an open answer page, normalised: 525 x 297/399 = 390.79 and
 # 380 x 141/316 = 169.56, so 0.6974 and 0.3026 (shown rounded as 70% and 30%).
 scoring:
