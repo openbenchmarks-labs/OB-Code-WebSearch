@@ -9,10 +9,11 @@ The same command run again resumes the newest run folder of the set while its `w
 window opens with the folder's first answer); `--new` starts another. A run stopped by the budget, the window, a price
 above its hold or a setup's failures in a row exits 2 and names what stopped it.
 
-`--latency N` is a times-only run: N questions drawn from the set by a seed of the set's sha256 and N, no baselines, the
-setups one after another and each one question at a time after one untimed warm-up search, so exactly one of our calls
-is in flight; a board marked not publishable, because the scores of a sample are not the set's, and latency.md /
-latency.json (harness/latency.py) with each setup's median times per search call, fetch call, model turn and question.
+`--latency N` is a times-only run: N questions drawn from those the set runs (never a closed one, `apart` repeats 0) by
+a seed of the set's sha256 and N, no baselines, the setups one after another and each one question at a time after one
+untimed warm-up search, so exactly one of our calls is in flight; a board marked not publishable, because the scores of
+a sample are not the set's, and latency.md / latency.json (harness/latency.py) with each setup's median times per search
+call, fetch call, model turn and question.
 
 A run folder, runs/<id>/, holds run.json (the set, commit and each arm's digest and first and last answer),
 answers.jsonl (one row per answer, appended; an answer asked again is a later row; `calls` holds each search and fetch
@@ -488,10 +489,15 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     questions, set_sha = load_set(a.set, a.questions)
     rows = {q[BENCH["question_id"]]: q for q in questions}
-    if a.latency:
-        drawn = random.Random(f"{set_sha}:{a.latency}").sample(sorted(rows), a.latency)
-        rows = {qid: rows[qid] for qid in sorted(drawn)}
     scoring = Scoring(BENCH["scoring"]) if a.set in BENCH["scoring"]["sets"] else None
+    if a.latency is not None:
+        # Only questions the set runs: a closed one (`apart` repeats 0) would be drawn and never asked.
+        runnable = sorted(q for q, row in rows.items() if not scoring or scoring.repeats(a.set, row))
+        if not 0 < a.latency <= len(runnable):
+            raise SystemExit(f"--latency takes 1 to {len(runnable)}: the {a.set} set runs {len(runnable)} of its "
+                             f"{len(rows)} questions")
+        drawn = random.Random(f"{set_sha}:{a.latency}").sample(runnable, a.latency)
+        rows = {qid: rows[qid] for qid in sorted(drawn)}
     RUNS.mkdir(exist_ok=True)
     run_id = a.run or (None if a.new else latest_open(a.set, a.dry, a.latency))
     if a.grade_only and not run_id:
