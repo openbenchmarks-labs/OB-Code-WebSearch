@@ -6,6 +6,7 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "implied, billed per successful request: 'Only successful requests are counted against your monthly quota and billed' (api-dashboard.search.brave.com/documentation/guides/rate-limiting), 12 Dec 2026"
       answer_usd: {expected: 0.0234, max: 0.16, source: "28 Oct val run, 55 answers, 4.67 billed searches each", date: 2026-11-23}
   brave_tokens_6100:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
@@ -14,4 +15,5 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "implied, billed per successful request: 'Only successful requests are counted against your monthly quota and billed' (api-dashboard.search.brave.com/documentation/guides/rate-limiting), 12 Dec 2026"
       answer_usd: {expected: 0.025, max: 0.16, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}

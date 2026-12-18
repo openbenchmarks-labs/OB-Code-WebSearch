@@ -6,6 +6,7 @@ setups:
       list_usd: 0.001
       basis: list
       bills_empty: true
+      bills_empty_source: "implied: a fixed fee per request including 10 results (docs.parallel.ai/getting-started/pricing), 12 Dec 2026"
       fetch_usd: 0.001
       fetch_source: https://docs.parallel.ai/getting-started/pricing (Extract API, $1 / 1,000 URLs)
       fetch_date: 2026-11-23
@@ -16,6 +17,7 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "implied: a fixed fee per request including 10 results (docs.parallel.ai/getting-started/pricing), 12 Dec 2026"
       fetch_usd: 0.001
       fetch_source: https://docs.parallel.ai/getting-started/pricing (Extract API, $1 / 1,000 URLs)
       fetch_date: 2026-11-23
@@ -27,6 +29,7 @@ setups:
       list_usd: 0.001
       basis: list
       bills_empty: true
+      bills_empty_source: "implied: a fixed fee per request including 10 results (docs.parallel.ai/getting-started/pricing), 12 Dec 2026"
       source: https://docs.parallel.ai/getting-started/pricing (Search API fast, $1 / 1k requests)
       date: 2026-11-19
       answer_usd: {expected: 0.004, max: 0.032, source: "28 Oct val run, 55 answers, 4.04 billed searches each", date: 2026-11-23}
@@ -37,4 +40,5 @@ setups:
       list_usd: 0.001
       basis: list
       bills_empty: true
+      bills_empty_source: "implied: a fixed fee per request including 10 results (docs.parallel.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.005, max: 0.032, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}

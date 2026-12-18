@@ -6,41 +6,46 @@ setups:
     pricing:
       list_usd: 0.007
       basis: list
-      bills_empty: false
+      bills_empty: true
+      bills_empty_source: "implied, priced per 1,000 requests with up to 10 results each; only a 503 is 'not billed' (exa.ai/pricing, exa.ai/docs/admin/error-codes), 12 Dec 2026"
       fetch_usd: 0.001
       fetch_source: https://exa.ai/pricing (Contents, $1 / 1k pages per content type; text only)
       fetch_date: 2026-11-23
-      answer_usd: {expected: 0.0375, max: 0.04, source: "no saved run, list_usd x 5 searches, plus fetch_usd x 5 fetches in search_and_fetch", date: 2026-11-23}
+      answer_usd: {expected: 0.0375, max: 0.229, source: "no saved run, list_usd x 5 searches, plus fetch_usd x 5 fetches in search_and_fetch; max = list_usd x 32 turns (+ fetch_usd x 5) since empty searches bill, 12 Dec 2026", date: 2026-11-23}
   exa_auto_domains:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only
     pricing:
       list_usd: 0.007
       basis: list
-      bills_empty: false
-      answer_usd: {expected: 0.035, max: 0.035, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
+      bills_empty: true
+      bills_empty_source: "implied, priced per 1,000 requests with up to 10 results each; only a 503 is 'not billed' (exa.ai/pricing, exa.ai/docs/admin/error-codes), 12 Dec 2026"
+      answer_usd: {expected: 0.035, max: 0.224, source: "no saved run, list_usd x 5 searches; max = list_usd x 32 turns (+ fetch_usd x 5) since empty searches bill, 12 Dec 2026", date: 2026-11-23}
   exa_fast:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only
     pricing:
       list_usd: 0.007
       basis: list
-      bills_empty: false
+      bills_empty: true
+      bills_empty_source: "implied, priced per 1,000 requests with up to 10 results each; only a 503 is 'not billed' (exa.ai/pricing, exa.ai/docs/admin/error-codes), 12 Dec 2026"
       source: https://exa.ai/docs/admin/pricing (/search fast, $7 / 1k requests)
       date: 2026-11-19
-      answer_usd: {expected: 0.0288, max: 0.035, source: "28 Oct val run, 55 answers, 4.11 billed searches each", date: 2026-11-23}
+      answer_usd: {expected: 0.0288, max: 0.224, source: "28 Oct val run, 55 answers, 4.11 billed searches each; max = list_usd x 32 turns (+ fetch_usd x 5) since empty searches bill, 12 Dec 2026", date: 2026-11-23}
   exa_lite:
     mode: search_only
     pricing:
       list_usd: 0.004
       basis: list
-      bills_empty: false
-      answer_usd: {expected: 0.02, max: 0.02, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
+      bills_empty: true
+      bills_empty_source: "implied, priced per 1,000 requests with up to 10 results each; only a 503 is 'not billed' (exa.ai/pricing, exa.ai/docs/admin/error-codes), 12 Dec 2026"
+      answer_usd: {expected: 0.02, max: 0.128, source: "no saved run, list_usd x 5 searches; max = list_usd x 32 turns (+ fetch_usd x 5) since empty searches bill, 12 Dec 2026", date: 2026-11-23}
   exa_instant:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only
     pricing:
       list_usd: 0.004
       basis: list
-      bills_empty: false
-      answer_usd: {expected: 0.0171, max: 0.02, source: "28 Oct val run, 55 answers, 4.27 billed searches each", date: 2026-11-23}
+      bills_empty: true
+      bills_empty_source: "implied, priced per 1,000 requests with up to 10 results each; only a 503 is 'not billed' (exa.ai/pricing, exa.ai/docs/admin/error-codes), 12 Dec 2026"
+      answer_usd: {expected: 0.0171, max: 0.128, source: "28 Oct val run, 55 answers, 4.27 billed searches each; max = list_usd x 32 turns (+ fetch_usd x 5) since empty searches bill, 12 Dec 2026", date: 2026-11-23}

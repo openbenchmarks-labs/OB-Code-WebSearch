@@ -7,6 +7,7 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "explicit: 'A successful response is billed even when it returns no results' (docs.perplexity.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.025, max: 0.16, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
   perplexity_fast_tool:
     mode: search_only
@@ -14,6 +15,7 @@ setups:
       list_usd: 0.001
       basis: list
       bills_empty: true
+      bills_empty_source: "explicit: 'A successful response is billed even when it returns no results' (docs.perplexity.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.005, max: 0.032, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
   perplexity_web_tool_budget:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
@@ -22,6 +24,7 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "explicit: 'A successful response is billed even when it returns no results' (docs.perplexity.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.025, max: 0.16, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
   perplexity_web_mcp:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
@@ -30,6 +33,7 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "explicit: 'A successful response is billed even when it returns no results' (docs.perplexity.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.025, max: 0.16, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
   perplexity_web_tool_siteq:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
@@ -38,4 +42,5 @@ setups:
       list_usd: 0.005
       basis: list
       bills_empty: true
+      bills_empty_source: "explicit: 'A successful response is billed even when it returns no results' (docs.perplexity.ai/getting-started/pricing), 12 Dec 2026"
       answer_usd: {expected: 0.025, max: 0.16, source: "no saved run, list_usd x 5 searches", date: 2026-11-23}
