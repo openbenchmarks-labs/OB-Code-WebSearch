@@ -1,8 +1,8 @@
 # OB-Code-Websearch
 
-Open, independent benchmark of web search APIs for developers and coding agents: which search API helps a coding agent write working API calls for enterprise products (Workday, SAP, UKG, Veeva, Genesys and ServiceNow). The model, tickets, search budget and run day stay fixed; only the search tool changes. Version 2 measures six search APIs, the ones its validation runs used: Firecrawl, Keenable, Nimble, Parallel, TinyFish and You.com.
+Open, independent benchmark of web search APIs for developers and coding agents: which search API helps a coding agent write working API calls for enterprise products (Workday, SAP, UKG, Veeva, Genesys and ServiceNow). The model, tickets, search budget and run day stay fixed; only the search tool changes. Version 2 measures ten search APIs (12 setups in [`STATUS.md`](STATUS.md)): Brave, Exa, Firecrawl, Keenable, Nimble, Parallel, Perplexity, Tavily, TinyFish and You.com.
 
-**Live leaderboard (version 1):** [openbenchmarks.com/web-search-for-coding-agents](https://openbenchmarks.com/web-search-for-coding-agents) · **Public dataset:** [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch)
+**Live leaderboard (version 2):** [openbenchmarks.com/web-search-for-coding-agents](https://openbenchmarks.com/web-search-for-coding-agents) · **Public dataset:** [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch)
 
 Published and maintained by **[OpenBenchmarks Labs](https://openbenchmarks.com)**.
 
@@ -17,9 +17,9 @@ Each task gives a coding agent a realistic integration ticket against an enterpr
 
 ## Tools
 
-The version 2 private run uses the 8 setups in [`STATUS.md`](STATUS.md): `firecrawl`, `keenable_pro`, `keenable_realtime`, `nimble_standard`, `parallel_advanced_tool`, `parallel_fast_tool`, `tinyfish` and `you_highlights_core`.
+The version 2 run uses the 12 setups in [`STATUS.md`](STATUS.md) across 10 search tools: `brave`, `exa_lite`, `firecrawl`, `keenable_pro`, `keenable_realtime`, `nimble_standard`, `parallel_advanced_tool`, `parallel_fast_tool`, `perplexity_fast_tool`, `tavily_advanced`, `tinyfish` and `you_highlights_core`.
 
-[`tools/`](tools/README.md) configures 13 search tools, the six above plus `brave`, `exa`, `linkup`, `perplexity`, `serp`, `tako` and `tavily`, which version 2 does not run.
+[`tools/`](tools/README.md) configures 13 search tools in total: the ten above plus `linkup`, `serp` and `tako`, whose setups remain excluded from version 2.
 
 ## Dataset
 
