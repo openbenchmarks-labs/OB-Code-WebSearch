@@ -6,10 +6,11 @@ import tempfile
 import unittest
 
 from judge.tiers import (
+    dedupe_runs,
     evaluate_runs,
-    load_deduped_run,
     main,
     mcnemar_exact_p,
+    percentile,
     wilson_ci,
 )
 
@@ -20,15 +21,15 @@ def _write_jsonl(path: Path, rows: list[dict]) -> Path:
 
 
 class TiersCliTests(unittest.TestCase):
-    def test_near_tie_keeps_both_providers_in_tier_1(self) -> None:
+    def test_near_tie_ranks_a_above_b_but_keeps_both_in_tier_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             rows_a: list[dict] = []
             rows_b: list[dict] = []
             for i in range(40):
-                if i < 24:
+                if i < 27:
                     pa, pb = True, True
-                elif i < 29:
+                elif i < 30:
                     pa, pb = True, False
                 elif i < 31:
                     pa, pb = False, True
@@ -42,18 +43,16 @@ class TiersCliTests(unittest.TestCase):
 
             summary = evaluate_runs(
                 [
-                    load_deduped_run(path_a, label="provider_a"),
-                    load_deduped_run(path_b, label="provider_b"),
+                    dedupe_runs(path_a, label="provider_a"),
+                    dedupe_runs(path_b, label="provider_b"),
                 ]
             )
             self.assertEqual(summary["leader"], "provider_a")
+            self.assertAlmostEqual(summary["results"][0]["score"], 0.75)
+            self.assertAlmostEqual(summary["results"][1]["score"], 0.70)
             self.assertEqual(summary["tier_1"], ["provider_a", "provider_b"])
-            self.assertEqual(summary["cheapest_tier_1"], "provider_b")
-            self.assertEqual(summary["fastest_tier_1"], "provider_b")
-            self.assertAlmostEqual(
-                summary["results"][1]["p_value_vs_leader"],
-                mcnemar_exact_p(5, 2),
-            )
+            self.assertAlmostEqual(summary["results"][1]["p_value_vs_leader"], 0.625)
+            self.assertAlmostEqual(summary["results"][1]["p_value_vs_leader"], mcnemar_exact_p(3, 1))
             self.assertFalse(summary["saturated"])
 
     def test_clear_separation_places_trailing_setup_in_tier_2(self) -> None:
@@ -66,32 +65,60 @@ class TiersCliTests(unittest.TestCase):
 
             summary = evaluate_runs(
                 [
-                    load_deduped_run(path_a, label="a"),
-                    load_deduped_run(path_b, label="b"),
+                    dedupe_runs(path_a, label="a"),
+                    dedupe_runs(path_b, label="b"),
                 ]
             )
             self.assertEqual(summary["tier_1"], ["a"])
             self.assertEqual(summary["results"][1]["tier"], 2)
             self.assertLess(summary["results"][1]["p_value_vs_leader"], 0.05)
 
-    def test_deduplication_and_unscored_filtering(self) -> None:
+    def test_composite_key_deduplication_and_failure_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             path = _write_jsonl(
                 tmp_path / "dup.jsonl",
                 [
-                    {"company_id": "acme", "passed": True, "latency_s": 1.0, "cost_usd": 0.02},
-                    {"company_id": "acme", "passed": True, "latency_s": 3.0, "cost_usd": 0.04},
-                    {"company_id": "acme", "status": "rate_limit", "passed": False},
+                    {"question_id": "q1", "company": "acme", "passed": True, "latency_s": 1.0, "cost_usd": 0.02},
+                    {"question_id": "q1", "company": "acme", "status": "vendor_5xx", "latency_s": 3.0, "cost_usd": 0.04},
+                    {"question_id": "q1", "company": "acme", "status": "all_4xx", "passed": True},
                 ],
             )
-            run = load_deduped_run(path, label="acme_run")
+            run = dedupe_runs(path, label="acme_run", id_keys=("question_id,company",))
             self.assertEqual(run["raw_scored_rows"], 2)
             self.assertEqual(run["deduped_count"], 1)
-            self.assertEqual(run["records"]["acme"]["latency"], 2.0)
-            self.assertAlmostEqual(run["records"]["acme"]["cost"], 0.03)
+            self.assertAlmostEqual(run["records"]["q1::acme"]["score"], 0.5)
+            self.assertAlmostEqual(run["records"]["q1::acme"]["latency"], 2.0)
+            self.assertAlmostEqual(run["records"]["q1::acme"]["cost"], 0.03)
 
-    def test_saturation_exits_nonzero_when_leader_misses_at_most_five(self) -> None:
+    def test_callouts_ignore_cheaper_faster_tier_2_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            path_a = _write_jsonl(
+                tmp_path / "a.jsonl",
+                [{"task_id": f"q{i}", "passed": i < 25, "latency_s": 3.0, "cost_usd": 0.10} for i in range(32)],
+            )
+            path_b = _write_jsonl(
+                tmp_path / "b.jsonl",
+                [{"task_id": f"q{i}", "passed": i < 24, "latency_s": 1.5, "cost_usd": 0.05} for i in range(32)],
+            )
+            path_c = _write_jsonl(
+                tmp_path / "c.jsonl",
+                [{"task_id": f"q{i}", "passed": i < 10, "latency_s": 0.1, "cost_usd": 0.001} for i in range(32)],
+            )
+            summary = evaluate_runs(
+                [
+                    dedupe_runs(path_a, label="a"),
+                    dedupe_runs(path_b, label="b"),
+                    dedupe_runs(path_c, label="c"),
+                ]
+            )
+            self.assertEqual(summary["tier_1"], ["a", "b"])
+            self.assertEqual(summary["cheapest_tier_1"], "b")
+            self.assertEqual(summary["fastest_tier_1"], "b")
+            self.assertEqual(percentile([float(x) for x in range(1, 21)], 95.0), 19.0)
+
+    def test_saturation_exit_code_and_allow_saturated_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             path_a = _write_jsonl(
@@ -102,10 +129,10 @@ class TiersCliTests(unittest.TestCase):
                 tmp_path / "b.jsonl",
                 [{"task_id": f"q{i}", "passed": i < 12} for i in range(25)],
             )
-            code = main([f"a={path_a}", f"b={path_b}"])
-            self.assertEqual(code, 2)
+            self.assertEqual(main([f"a={path_a}", f"b={path_b}"]), 2)
+            self.assertEqual(main([f"a={path_a}", f"b={path_b}", "--allow-saturated"]), 0)
 
-    def test_continuous_scores_use_paired_bootstrap(self) -> None:
+    def test_partial_scores_deterministic_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             path_a = _write_jsonl(
@@ -116,16 +143,13 @@ class TiersCliTests(unittest.TestCase):
                 tmp_path / "b.jsonl",
                 [{"contract_id": f"c{i}", "score": 0.58 if i % 2 == 0 else 0.61} for i in range(20)],
             )
-            summary = evaluate_runs(
-                [
-                    load_deduped_run(path_a, label="a"),
-                    load_deduped_run(path_b, label="b"),
-                ],
-                draws=500,
-                seed=7,
-            )
-            self.assertEqual(summary["mode"], "continuous")
-            self.assertEqual(summary["tier_1"], ["a", "b"])
+            run_a = dedupe_runs(path_a, label="a")
+            run_b = dedupe_runs(path_b, label="b")
+            s1 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=42)
+            s2 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=42)
+            self.assertEqual(s1, s2)
+            self.assertEqual(s1["mode"], "partial")
+            self.assertEqual(s1["tier_1"], ["a", "b"])
             lo, hi = wilson_ci(15, 20)
             self.assertLess(lo, 0.75)
             self.assertGreater(hi, 0.75)

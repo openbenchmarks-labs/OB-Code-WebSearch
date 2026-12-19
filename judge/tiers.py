@@ -41,8 +41,19 @@ UNSCORED_STATUSES = {
     "model_error",
     "rate_limit",
     "bad_request",
+    "all_4xx",
     "skipped",
     "apart",
+}
+
+VENDOR_MISS_STATUSES = {
+    "vendor_5xx",
+    "vendor_timeout",
+    "vendor_reset",
+    "vendor_error",
+    "search_timeout",
+    "timeout",
+    "5xx",
 }
 
 
@@ -67,11 +78,30 @@ def _extract_first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
+def _extract_id(row: dict[str, Any], id_keys: tuple[str, ...]) -> str | None:
+    """Resolve a single ID key or a comma-separated composite key (e.g. 'question_id,company')."""
+    for spec in id_keys:
+        if "," in spec:
+            parts = [part.strip() for part in spec.split(",") if part.strip()]
+            if parts and all(part in row and row[part] is not None for part in parts):
+                return "::".join(str(row[part]) for part in parts)
+        elif spec in row and row[spec] is not None:
+            return str(row[spec])
+    return None
+
+
 def _is_unscored(row: dict[str, Any]) -> bool:
     if row.get("scored") is False:
         return True
     status = row.get("status")
-    if isinstance(status, str) and status.lower() in UNSCORED_STATUSES:
+    if isinstance(status, str) and status.strip().lower() in UNSCORED_STATUSES:
+        return True
+    return False
+
+
+def _is_vendor_miss(row: dict[str, Any]) -> bool:
+    status = row.get("status")
+    if isinstance(status, str) and status.strip().lower() in VENDOR_MISS_STATUSES:
         return True
     return False
 
@@ -109,7 +139,7 @@ def _coerce_number(value: Any) -> float | None:
         return None
 
 
-def load_deduped_run(
+def dedupe_runs(
     path: str | Path,
     *,
     label: str | None = None,
@@ -118,7 +148,7 @@ def load_deduped_run(
     latency_keys: tuple[str, ...] = DEFAULT_LATENCY_KEYS,
     cost_keys: tuple[str, ...] = DEFAULT_COST_KEYS,
 ) -> dict[str, Any]:
-    """Load one completed run JSONL and deduplicate by question/entity ID."""
+    """Load one completed run JSONL and deduplicate by entity/question/contract ID."""
     rows = load_jsonl(path)
     run_label = label or Path(path).stem
     grouped: dict[str, dict[str, list[float]]] = {}
@@ -127,13 +157,18 @@ def load_deduped_run(
     for row in rows:
         if _is_unscored(row):
             continue
-        entity_id = _extract_first(row, id_keys)
-        score = _coerce_score(_extract_first(row, score_keys))
-        if entity_id is None or score is None:
+        entity_id = _extract_id(row, id_keys)
+        if entity_id is None:
             continue
+        if _is_vendor_miss(row):
+            score: float | None = 0.0
+        else:
+            score = _coerce_score(_extract_first(row, score_keys))
+        if score is None:
+            continue
+
         raw_count += 1
-        key = str(entity_id)
-        bucket = grouped.setdefault(key, {"scores": [], "latencies": [], "costs": []})
+        bucket = grouped.setdefault(entity_id, {"scores": [], "latencies": [], "costs": []})
         bucket["scores"].append(score)
 
         lat = _coerce_number(_extract_first(row, latency_keys))
@@ -158,6 +193,9 @@ def load_deduped_run(
         "deduped_count": len(records),
         "records": records,
     }
+
+
+load_deduped_run = dedupe_runs
 
 
 def wilson_ci(successes: float, total: int, z: float = Z_95) -> tuple[float, float]:
@@ -194,7 +232,7 @@ def bootstrap_ci(
     seed: int = DEFAULT_BOOTSTRAP_SEED,
     alpha: float = DEFAULT_ALPHA,
 ) -> tuple[float, float]:
-    """Percentile bootstrap confidence interval for the mean."""
+    """Non-parametric percentile bootstrap confidence interval for the mean."""
     if not values:
         return (0.0, 0.0)
     if len(values) == 1:
@@ -239,19 +277,14 @@ def paired_bootstrap_p(
 
 
 def percentile(values: list[float], q: float) -> float | None:
-    """Linear-interpolated percentile for q in [0, 100]."""
+    """Nearest-rank percentile for q in (0, 100]."""
     if not values:
         return None
     ordered = sorted(values)
     if len(ordered) == 1:
         return ordered[0]
-    pos = (q / 100.0) * (len(ordered) - 1)
-    lo = math.floor(pos)
-    hi = math.ceil(pos)
-    if lo == hi:
-        return ordered[lo]
-    weight = pos - lo
-    return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
+    rank = max(1, min(len(ordered), int(math.ceil((q / 100.0) * len(ordered)))))
+    return ordered[rank - 1]
 
 
 def is_binary_values(values: list[float]) -> bool:
@@ -261,6 +294,7 @@ def is_binary_values(values: list[float]) -> bool:
 def evaluate_runs(
     runs: list[dict[str, Any]],
     *,
+    mode: str = "auto",
     alpha: float = DEFAULT_ALPHA,
     draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
@@ -269,6 +303,8 @@ def evaluate_runs(
     """Compute paired comparisons, Tier 1 clustering, callouts, and headroom check."""
     if len(runs) < 2:
         raise ValueError("At least two run files are required for paired comparison")
+    if mode not in {"auto", "binary", "partial"}:
+        raise ValueError(f"Unsupported mode: {mode}")
 
     shared_ids = sorted(set.intersection(*(set(r["records"].keys()) for r in runs)))
     if not shared_ids:
@@ -279,7 +315,12 @@ def evaluate_runs(
         for r in runs
         for qid in shared_ids
     ]
-    binary_mode = is_binary_values(all_scores)
+    if mode == "binary":
+        binary_mode = True
+    elif mode == "partial":
+        binary_mode = False
+    else:
+        binary_mode = is_binary_values(all_scores)
 
     entries: list[dict[str, Any]] = []
     for idx, run in enumerate(runs):
@@ -297,7 +338,7 @@ def evaluate_runs(
         mean_score = statistics.fmean(scores)
         if binary_mode:
             ci_low, ci_high = wilson_ci(sum(scores), len(scores))
-            misses = int(round(sum(1.0 - s for s in scores)))
+            misses = sum(1 for s in scores if s < 1.0)
         else:
             ci_low, ci_high = bootstrap_ci(scores, draws=draws, seed=seed + idx, alpha=alpha)
             misses = None
@@ -386,7 +427,7 @@ def evaluate_runs(
     )
 
     return {
-        "mode": "binary" if binary_mode else "continuous",
+        "mode": "binary" if binary_mode else "partial",
         "alpha": alpha,
         "paired_items": len(shared_ids),
         "leader": leader["label"],
@@ -447,10 +488,16 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Two or more completed run JSONL paths (optionally formatted as label=path.jsonl).",
     )
+    parser.add_argument("--mode", choices=("auto", "binary", "partial"), default="auto")
     parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
     parser.add_argument("--draws", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     parser.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED)
     parser.add_argument("--saturation-max-misses", type=int, default=DEFAULT_SATURATION_MAX_MISSES)
+    parser.add_argument(
+        "--allow-saturated",
+        action="store_true",
+        help="Exit 0 even when binary leader misses <= threshold.",
+    )
     parser.add_argument("--id-key", action="append", dest="id_keys")
     parser.add_argument("--score-key", action="append", dest="score_keys")
     parser.add_argument("--latency-key", action="append", dest="latency_keys")
@@ -469,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
     cost_keys = tuple(args.cost_keys) if args.cost_keys else DEFAULT_COST_KEYS
 
     loaded = [
-        load_deduped_run(
+        dedupe_runs(
             path,
             label=label,
             id_keys=id_keys,
@@ -481,6 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
     summary = evaluate_runs(
         loaded,
+        mode=args.mode,
         alpha=args.alpha,
         draws=args.draws,
         seed=args.seed,
@@ -492,9 +540,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_report(summary))
 
-    return 2 if summary["saturated"] else 0
+    if summary["saturated"] and not args.allow_saturated:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
