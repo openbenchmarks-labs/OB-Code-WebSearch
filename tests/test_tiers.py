@@ -51,6 +51,8 @@ class TiersCliTests(unittest.TestCase):
             self.assertAlmostEqual(summary["results"][0]["score"], 0.75)
             self.assertAlmostEqual(summary["results"][1]["score"], 0.70)
             self.assertEqual(summary["tier_1"], ["provider_a", "provider_b"])
+            self.assertEqual(summary["fastest_tier_1"], "provider_b")
+            self.assertTrue(summary["timings_comparable"])
             self.assertAlmostEqual(summary["results"][1]["p_value_vs_leader"], 0.625)
             self.assertAlmostEqual(summary["results"][1]["p_value_vs_leader"], mcnemar_exact_p(3, 1))
             self.assertFalse(summary["saturated"])
@@ -90,6 +92,38 @@ class TiersCliTests(unittest.TestCase):
             self.assertAlmostEqual(run["records"]["q1::acme"]["score"], 0.5)
             self.assertAlmostEqual(run["records"]["q1::acme"]["latency"], 2.0)
             self.assertAlmostEqual(run["records"]["q1::acme"]["cost"], 0.03)
+
+    def test_latency_unit_normalization_and_comparability_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Setup A logs milliseconds (800 ms == 0.8 s); Setup B logs seconds (1.2 s).
+            path_a = _write_jsonl(
+                tmp_path / "a_ms.jsonl",
+                [{"task_id": f"q{i}", "passed": True, "latency_ms": 800} for i in range(10)],
+            )
+            path_b = _write_jsonl(
+                tmp_path / "b_s.jsonl",
+                [{"task_id": f"q{i}", "passed": True, "latency_s": 1.2} for i in range(10)],
+            )
+            norm = evaluate_runs(
+                [dedupe_runs(path_a, label="a_ms"), dedupe_runs(path_b, label="b_s")]
+            )
+            self.assertTrue(norm["timings_comparable"])
+            self.assertEqual(norm["fastest_tier_1"], "a_ms")
+
+            # Setup C only times 3 of the 10 shared items -> fastest_tier_1 must be None.
+            path_c = _write_jsonl(
+                tmp_path / "c_partial.jsonl",
+                [
+                    {"task_id": f"q{i}", "passed": True, "latency_s": 0.1 if i < 3 else None}
+                    for i in range(10)
+                ],
+            )
+            incomp = evaluate_runs(
+                [dedupe_runs(path_a, label="a_ms"), dedupe_runs(path_c, label="c_partial")]
+            )
+            self.assertFalse(incomp["timings_comparable"])
+            self.assertIsNone(incomp["fastest_tier_1"])
 
     def test_callouts_ignore_cheaper_faster_tier_2_setup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,8 +179,8 @@ class TiersCliTests(unittest.TestCase):
             )
             run_a = dedupe_runs(path_a, label="a")
             run_b = dedupe_runs(path_b, label="b")
-            s1 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=42)
-            s2 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=42)
+            s1 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=20261117)
+            s2 = evaluate_runs([run_a, run_b], mode="partial", draws=500, seed=20261117)
             self.assertEqual(s1, s2)
             self.assertEqual(s1["mode"], "partial")
             self.assertEqual(s1["tier_1"], ["a", "b"])

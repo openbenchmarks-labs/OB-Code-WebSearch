@@ -17,8 +17,8 @@ A field is a name the request sends: a query parameter, a JSON body key (nested 
 
 ## Paired statistical tiering (`judge.tiers`)
 
-Compare two or more completed run JSONL files offline (Wilson 95% + exact two-sided McNemar for binary outcomes, percentile/paired bootstrap for partial scores, Tier 1 callouts, and exit code `2` when leader misses `<= 5`):
+Compare two or more completed run JSONL files offline (Wilson 95% + exact two-sided McNemar for binary outcomes, percentile/paired bootstrap for partial scores, Tier 1 callouts with seconds-normalized latency comparability checks, and exit code `2` when leader misses `<= 5`). On repeated-trial splits (`repeats: 3`), `--mode auto` treats fractional repeat means as partial and skips the binary saturation gate; pass `--mode binary` to count any item with mean score `< 1.0` as a miss:
 
 ```sh
-python3 -B -m judge.tiers run_a.jsonl run_b.jsonl --mode auto --alpha 0.05 --seed 42
+python3 -B -m judge.tiers run_a.jsonl run_b.jsonl --mode auto --alpha 0.05 --seed 20261117
 ```

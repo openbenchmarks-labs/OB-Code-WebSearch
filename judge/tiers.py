@@ -78,6 +78,16 @@ def _extract_first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
+def _extract_first_with_key(
+    row: dict[str, Any],
+    keys: tuple[str, ...],
+) -> tuple[str | None, Any]:
+    for key in keys:
+        if key in row and row[key] is not None:
+            return (key, row[key])
+    return (None, None)
+
+
 def _extract_id(row: dict[str, Any], id_keys: tuple[str, ...]) -> str | None:
     """Resolve a single ID key or a comma-separated composite key (e.g. 'question_id,company')."""
     for spec in id_keys:
@@ -139,6 +149,15 @@ def _coerce_number(value: Any) -> float | None:
         return None
 
 
+def _normalize_latency_seconds(key: str | None, value: Any) -> float | None:
+    num = _coerce_number(value)
+    if num is None:
+        return None
+    if key is not None and key.lower().endswith("_ms"):
+        return num / 1000.0
+    return num
+
+
 def dedupe_runs(
     path: str | Path,
     *,
@@ -171,9 +190,10 @@ def dedupe_runs(
         bucket = grouped.setdefault(entity_id, {"scores": [], "latencies": [], "costs": []})
         bucket["scores"].append(score)
 
-        lat = _coerce_number(_extract_first(row, latency_keys))
-        if lat is not None:
-            bucket["latencies"].append(lat)
+        lat_key, lat_raw = _extract_first_with_key(row, latency_keys)
+        lat_s = _normalize_latency_seconds(lat_key, lat_raw)
+        if lat_s is not None:
+            bucket["latencies"].append(lat_s)
         cost = _coerce_number(_extract_first(row, cost_keys))
         if cost is not None:
             bucket["costs"].append(cost)
@@ -325,6 +345,9 @@ def evaluate_runs(
     entries: list[dict[str, Any]] = []
     for idx, run in enumerate(runs):
         scores = [float(run["records"][qid]["score"]) for qid in shared_ids]
+        timed_ids = frozenset(
+            qid for qid in shared_ids if run["records"][qid]["latency"] is not None
+        )
         latencies = [
             float(run["records"][qid]["latency"])
             for qid in shared_ids
@@ -350,6 +373,7 @@ def evaluate_runs(
                 "raw_scored_rows": run["raw_scored_rows"],
                 "deduped_count": run["deduped_count"],
                 "paired_count": len(shared_ids),
+                "timed_count": len(timed_ids),
                 "score": mean_score,
                 "ci_95": [ci_low, ci_high],
                 "misses": misses,
@@ -358,6 +382,7 @@ def evaluate_runs(
                 "cost_median": statistics.median(costs) if costs else None,
                 "cost_p95": percentile(costs, 95.0),
                 "_scores": scores,
+                "_timed_ids": timed_ids,
             }
         )
 
@@ -399,9 +424,6 @@ def evaluate_runs(
         entry["p_value_vs_leader"] = p_val
         entry["tier"] = 1 if p_val >= alpha else 2
 
-    for entry in entries:
-        entry.pop("_scores", None)
-
     tier_1 = [e for e in entries if e["tier"] == 1]
     tier_1_labels = [e["label"] for e in tier_1]
 
@@ -412,12 +434,21 @@ def evaluate_runs(
         else None
     )
 
-    with_latency = [e for e in tier_1 if e["latency_median"] is not None]
+    timed_sets = [e["_timed_ids"] for e in tier_1]
+    timings_comparable = bool(
+        tier_1
+        and timed_sets[0]
+        and all(tset == timed_sets[0] for tset in timed_sets[1:])
+    )
     fastest_tier_1 = (
-        min(with_latency, key=lambda e: (e["latency_median"], -e["score"], e["label"]))["label"]
-        if with_latency
+        min(tier_1, key=lambda e: (e["latency_median"], -e["score"], e["label"]))["label"]
+        if timings_comparable
         else None
     )
+
+    for entry in entries:
+        entry.pop("_scores", None)
+        entry.pop("_timed_ids", None)
 
     leader_misses = leader["misses"]
     saturated = bool(
@@ -437,6 +468,7 @@ def evaluate_runs(
         "tier_1": tier_1_labels,
         "cheapest_tier_1": cheapest_tier_1,
         "fastest_tier_1": fastest_tier_1,
+        "timings_comparable": timings_comparable,
         "results": entries,
     }
 
@@ -450,9 +482,9 @@ def format_report(summary: dict[str, Any]) -> str:
         f"Mode: {summary['mode']} | Paired IDs: {summary['paired_items']} | Alpha: {summary['alpha']}",
         f"Leader: {summary['leader']} | Tier 1: {', '.join(summary['tier_1'])}",
         f"Tier 1 cheapest (median): {summary['cheapest_tier_1'] or '-'} | "
-        f"Tier 1 fastest (median): {summary['fastest_tier_1'] or '-'}",
+        f"Tier 1 fastest (median, s): {summary['fastest_tier_1'] or '-'}",
         "",
-        "Setup | Score | 95% CI | p vs leader | Tier | Lat med/p95 | Cost med/p95",
+        "Setup | Score | 95% CI | p vs leader | Tier | Lat s med/p95 | Cost med/p95",
         "--- | --- | --- | --- | --- | --- | ---",
     ]
     for item in summary["results"]:
