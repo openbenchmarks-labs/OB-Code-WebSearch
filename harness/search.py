@@ -397,8 +397,9 @@ class FirecrawlSearch(IntentTool):
     # tool-helpers.ts:59 "Query for web and semantic tool discovery. Operators include ...; the set is non-exhaustive.
     # Catalogue browsing is available through firecrawl_find_tools.", with tool discovery and the catalogue tool, which
     # this board does not have, left out.
-    query_description = ("Query for web search. Operators include quoted phrases, `-term`, `site:host`, `inurl:term`, "
-                         "`intitle:term`, and `related:host`; the set is non-exhaustive.")
+    query_description = ("Query for web search. Write a short plain-language query naming the product and what you need. "
+                         "Do not use quoted phrases, site:, or other search operators in any query. "
+                         "If a search returns no results, rephrase it in different plain words.")
     last_meta: dict[str, Any] | None = None
 
     def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
