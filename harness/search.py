@@ -199,7 +199,8 @@ class IntentTool:
     publish one: Exa (exa-py), Linkup (`linkup_search`), TinyFish (`SEARCH_TOOL`), Firecrawl (`firecrawl_search`), Brave
     (`brave_llm_context`), Tavily (`tavily_search`), You (`you-search`) and Parallel (`search_web`, ParallelFastTool and
     its mode subclasses; Parallel's non-tool arms are
-    comparison arms that measure it without its tool). The tool name and
+    comparison arms that measure it without its tool). A vendor may instead give its own `query` text for this board;
+    Firecrawl does (16 Dec 2026). The tool name and
     its description stay the shared `web_search` ones (agent.WEB_SEARCH_TOOL), so every lane sees one tool. Clauses about
     tools or request options this board does not have are left out, and each class names them. Fields the board fixes
     (mode, depth, result count, output type, content mode, domain filter) stay fixed and hidden; only `query` and the
@@ -384,8 +385,10 @@ class ParallelAdvancedTool(ParallelFastTool):
 
 class FirecrawlSearch(IntentTool):
     """Firecrawl search + scrape: plain `/v2/search`, `{query, limit}`, Firecrawl's general search endpoint. The model
-    sees Firecrawl's own search tool's `query` (firecrawl-mcp-server src/tool-helpers.ts and server.ts, read 10 Nov
-    2026) and nothing else. Left out: `categories` (documented, docs.firecrawl.dev/
+    sees one field, `query`, with the query text Firecrawl gave for this board on 16 Dec 2026 (concise natural-language
+    queries, no quoted phrases or `site:` at first, broader when a search returns nothing). Until then it saw
+    `firecrawl_search`'s `query` text (firecrawl-mcp-server src/tool-helpers.ts:60, which lists quoted phrases and
+    `site:host` among its operators). Left out: `categories` (documented, docs.firecrawl.dev/
     api-reference/endpoint/search.md:311-320, but Firecrawl's tool pushes `developer` for every programming question,
     which this board does not), `scrapeOptions` (fetches pages), `sources` and `domainTools` (Alexandria tools),
     `limit` (8 for every vendor), `includeDomains`/`excludeDomains` (the shared `site:` rule owns the filter)."""
@@ -394,11 +397,8 @@ class FirecrawlSearch(IntentTool):
     # Firecrawl documents `site:` as a query operator ("Only returns results from a specified website",
     # docs.firecrawl.dev/api-reference/endpoint/search.md:19): `site:` stays in the query as written.
     site_lift: SiteLift = False
-    # tool-helpers.ts:59 "Query for web and semantic tool discovery. Operators include ...; the set is non-exhaustive.
-    # Catalogue browsing is available through firecrawl_find_tools.", with tool discovery and the catalogue tool, which
-    # this board does not have, left out.
-    query_description = ("Query for web search. Operators include quoted phrases, `-term`, `site:host`, `inurl:term`, "
-                         "`intitle:term`, and `related:host`; the set is non-exhaustive.")
+    query_description = ("Query for web search. Write a concise natural-language query. Start without quoted phrases "
+                         "or `site:`. If a search returns no results, broaden the query.")
     last_meta: dict[str, Any] | None = None
 
     def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
