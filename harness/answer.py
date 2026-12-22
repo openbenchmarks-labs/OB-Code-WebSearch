@@ -116,7 +116,8 @@ def probe(setup: str) -> dict:
                 pass
             except Exception as exc:  # noqa: BLE001
                 sent.append({"raises": f"{type(exc).__name__}: {exc}"})
-    return {"tool": agent._search_tool(backend), "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
+    mcp_meta = {"mcp_tools": list(backend.tools)} if hasattr(backend, "mcp_tools") else {}
+    return {"tool": agent._search_tool(backend), **mcp_meta, "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
 
 
 def warm_up(arm: str) -> str | None:
@@ -252,11 +253,7 @@ def _canned(question: dict, setup: str) -> dict:
 
 
 def price(setup: str) -> dict:
-    for path in (HERE.parent / "tools").glob("*.yaml"):
-        setups = yaml.safe_load(path.read_text()).get("setups") or {}
-        if setup in setups:
-            return setups[setup].get("pricing") or {}
-    return {}
+    return vendors.setup_entry(setup).get("pricing") or {}
 
 
 def load_environment() -> None:
@@ -291,12 +288,20 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         make_llm_client(timeout=180, max_retries=1),
     )
     sent = [call for call in run.searches if call.request_attempted]
+    data_sent = [call for call in sent if call.n_queries > 0] or sent
     pricing = price(ARMS[setup][0])
-    billed = sum(1 for call in sent
-                 if not call.error and not call.unbilled and (call.n_hits or pricing.get("bills_empty")))
-    fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
+    search_cost = sum(
+        call.cost_usd if call.cost_usd is not None else float(pricing.get("list_usd") or 0)
+        for call in sent
+        if not call.error and not call.unbilled and (call.n_hits or pricing.get("bills_empty") or (call.cost_usd or 0) > 0)
+    )
+    fetch_cost = sum(
+        call.cost_usd if call.cost_usd is not None else float(pricing.get("fetch_usd") or 0)
+        for call in run.fetches
+        if call.request_attempted and not call.error
+    )
     per_mtok = CONFIG["usd_per_mtok"]
-    vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
+    vendor_cost = search_cost + fetch_cost
     cached = run.llm_cached_prompt_tokens
     write_30m, write_12h = run.llm_cache_write_30m_tokens, run.llm_cache_write_12h_tokens
     plain = run.llm_prompt_tokens - cached - write_30m - write_12h
@@ -323,12 +328,12 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     error = run.error
     if run.error:
         status = "infra_error"
-    elif sent and all(call.failure_class == "request_rejected" for call in sent):
+    elif data_sent and all(call.failure_class == "request_rejected" for call in data_sent):
         # A rejected request may be ours; exhausting retries does not make it a vendor outage.
-        status, error = "infra_error", sent[-1].error
-    elif sent and all(call.error for call in sent):
+        status, error = "infra_error", data_sent[-1].error
+    elif data_sent and all(call.error for call in data_sent):
         status = "vendor_error"
-    elif sent and all(not call.error and call.n_hits == 0 for call in sent):
+    elif data_sent and all(not call.error and call.n_hits == 0 for call in data_sent):
         status = "vendor_empty"
     else:
         status = "ok"

@@ -5,6 +5,7 @@ Commands, from the repo root.
 ```sh
 uv venv && uv pip install -r requirements.txt
 .venv/bin/python -B -m harness.answer data/questions.jsonl   # offline selftest, no API keys
+.venv/bin/python -B -m unittest discover -s tests            # offline unit tests for firecrawl_mcp, no network
 .venv/bin/python -B -m harness.run --set public --dry        # canned replies, no spend; grades and writes the board
 .venv/bin/python -B -m judge.grade SET.jsonl                 # each key's accepted request is on its docs page
 ```
