@@ -9,11 +9,19 @@ from __future__ import annotations
 import json
 import os
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest import mock
 
 from harness import agent, answer, latency, search
-from harness.firecrawl_mcp import MAX_TOOL_DESCRIPTION, FirecrawlMcp, McpCall
+from harness.firecrawl_mcp import (
+    MAX_TOOL_DESCRIPTION,
+    FirecrawlMcp,
+    McpAuthError,
+    McpCall,
+    clear_mcp_cache,
+    parse_sse_messages,
+)
 
 PAGE = "# Workday docs\n" + "x" * 20_000
 SEARCH_REPLY = json.dumps({
@@ -27,10 +35,12 @@ DEV_REPLY_RAW = {"structuredContent": {"results": [{"id": "doc:1", "url": "https
 class FakeMcp:
     """Fake FirecrawlMcp with scripted replies and no network; leaves vendor meta on backend like vendor_call."""
 
-    def __init__(self, backend, replies):
+    def __init__(self, backend, replies, *, connect_ms: int = 0):
         self.backend = backend
         self.replies = list(replies)
         self.calls: list[tuple[str, dict]] = []
+        self.connect_ms = connect_ms
+        self.url = "https://mcp.firecrawl.dev/v2/mcp"
 
     def tool_specs(self, *, allow_fetch: bool = True):
         names = [
@@ -46,6 +56,12 @@ class FakeMcp:
 
     def system_instructions(self, *, allow_fetch: bool = True):
         return "Use firecrawl_developer_search for programming docs or alexandria_library_search for providers."
+
+    def fingerprint(self):
+        return {
+            "mcp_instructions_sha256": "a" * 64,
+            "mcp_tools_sha256": "b" * 64,
+        }
 
     def is_free(self, name: str) -> bool:
         return name == "alexandria_library_search"
@@ -102,9 +118,9 @@ class FakeLlm:
         )
 
 
-def run_lane(replies, turns, **limits):
+def run_lane(replies, turns, *, connect_ms: int = 0, max_results: int = 8, **limits):
     backend = search.FirecrawlMcpBackend()
-    backend._client = FakeMcp(backend, replies)
+    backend._client = FakeMcp(backend, replies, connect_ms=connect_ms)
     llm = FakeLlm(turns)
     with mock.patch.object(agent, "get_backend", return_value=backend):
         run = agent.run_agent(
@@ -114,7 +130,7 @@ def run_lane(replies, turns, **limits):
             model="gpt-6-sol",
             reasoning_effort="medium",
             max_turns=12,
-            max_results=8,
+            max_results=max_results,
             system="You find the exact API request.",
             text_format={"type": "text"},
             **limits,
@@ -131,6 +147,12 @@ def shown_outputs(llm: FakeLlm) -> list[dict]:
 
 
 class TestFirecrawlMcp(unittest.TestCase):
+    def setUp(self):
+        clear_mcp_cache()
+
+    def tearDown(self):
+        clear_mcp_cache()
+
     def test_config_exposes_tools_and_keeps_firecrawl_intact(self):
         fc = search.setup_entry("firecrawl")
         self.assertEqual(fc["mode"], ["search_only", "search_and_fetch"])
@@ -248,13 +270,12 @@ class TestFirecrawlMcp(unittest.TestCase):
             "firecrawl_scrape",
         ])
 
-        # Verify system messages include server instructions and same-turn batching guidance without remaining budget count.
         system_msgs = [m["content"] for m in llm.requests[0]["input"] if m.get("role") == "system"]
         self.assertTrue(any("same turn alongside search calls" in m for m in system_msgs))
         self.assertTrue(any("firecrawl_developer_search" in m for m in system_msgs))
+        self.assertTrue(any("calls list counts as one search" in m for m in system_msgs))
 
         shown = shown_outputs(llm)
-        # No remaining-budget field in any tool output (matches upstream OB-Code-WebSearch policy).
         for out in shown:
             self.assertNotIn("budget", out)
         self.assertEqual(shown[0], {"tool": "alexandria_library_search", "result": "catalogue listing"})
@@ -270,7 +291,6 @@ class TestFirecrawlMcp(unittest.TestCase):
             ],
         )
 
-        # Verify search records: (n_queries, n_hits, unbilled, cost_usd)
         self.assertEqual(
             [(s.n_queries, s.n_hits, s.unbilled, s.cost_usd) for s in run.searches],
             [
@@ -286,6 +306,256 @@ class TestFirecrawlMcp(unittest.TestCase):
         self.assertEqual(len(run.fetches), 1)
         self.assertAlmostEqual(run.fetches[0].cost_usd, 0.00083)
         self.assertEqual(len(backend._client.calls), 7)
+
+    def test_c2_alexandria_library_read_charges_len_calls_and_refuses_over_budget(self):
+        replies = [
+            {"text": json.dumps({"creditsCost": 6, "data": {"alexandria": [{"records": [1]}, {"records": [2]}, {"records": [3]}]}})},
+            {"text": json.dumps({"creditsCost": 2, "data": {"alexandria": [{"records": [4]}]}})},
+        ]
+        turns = [
+            [("alexandria_library_read", {"calls": [
+                {"provider": "a", "capability": "c1"},
+                {"provider": "a", "capability": "c2"},
+                {"provider": "a", "capability": "c3"},
+            ]})],  # 3 ops of 4 -> 1 left
+            [("alexandria_library_read", {"calls": [
+                {"provider": "a", "capability": "c4"},
+                {"provider": "a", "capability": "c5"},
+            ]})],  # 2 ops > 1 left -> refused cleanly without executing
+            [("alexandria_library_read", {"calls": [
+                {"provider": "a", "capability": "c4"},
+            ]})],  # 1 op <= 1 left -> allowed
+            [("firecrawl_search", {"query": "over budget"})],  # 0 left -> exhausted
+            [],
+        ]
+        run, llm, backend = run_lane(replies, turns, max_searches=4, max_fetches=0, allow_search=True, allow_fetch=False)
+        self.assertIsNone(run.error)
+        self.assertEqual(len(backend._client.calls), 2)
+        self.assertEqual([(s.n_queries, s.n_hits) for s in run.searches], [(3, 3), (1, 1)])
+        shown = shown_outputs(llm)
+        self.assertIn("requested 2 capability calls", shown[1]["error"])
+        self.assertEqual(shown[3]["error"], "search budget exhausted; answer now")
+
+    def test_c2_limit_and_k_default_and_clamp_to_max_results(self):
+        replies = [
+            {"text": SEARCH_REPLY},
+            {"text": SEARCH_REPLY},
+            {"text": DEV_REPLY_TEXT, "raw": DEV_REPLY_RAW},
+            {"text": DEV_REPLY_TEXT, "raw": DEV_REPLY_RAW},
+        ]
+        turns = [
+            [("firecrawl_search", {"query": "omitted limit"})],
+            [("firecrawl_search", {"query": "huge limit", "limit": 100})],
+            [("firecrawl_developer_search", {"query": "omitted k"})],
+            [("firecrawl_developer_search", {"query": "huge k", "k": 50})],
+            [],
+        ]
+        run, _, backend = run_lane(
+            replies, turns, max_searches=5, max_fetches=0, max_results=8, allow_search=True, allow_fetch=False
+        )
+        self.assertIsNone(run.error)
+        self.assertEqual(backend._client.calls[0][1]["limit"], 8)
+        self.assertEqual(backend._client.calls[1][1]["limit"], 8)
+        self.assertEqual(backend._client.calls[2][1]["k"], 8)
+        self.assertEqual(backend._client.calls[3][1]["k"], 8)
+        # All 4 calls stay at 2 credits ($0.00166) under the clamped cap.
+        for s in run.searches:
+            self.assertAlmostEqual(s.cost_usd, round(2 * 0.00083, 6))
+
+    def test_c5_spec_cache_reuse_connect_ms_and_session_expiry_reconnect(self):
+        rpc_methods: list[str] = []
+        session_counter = {"n": 0}
+        expire_next_call = {"flag": False}
+
+        def fake_post(self_client, body):
+            method = body.get("method", "")
+            rpc_methods.append(method)
+            self_client._last_post_ms = 11
+            if method == "initialize":
+                session_counter["n"] += 1
+                self_client.session_id = f"sess-{session_counter['n']}"
+                return 200, [{"id": body["id"], "result": {"instructions": "Server guidance v1"}}]
+            if method == "notifications/initialized":
+                return 202, [{}]
+            if method == "tools/list":
+                return 200, [{"id": body["id"], "result": {"tools": [
+                    {"name": "firecrawl_search", "description": "Search", "inputSchema": {"type": "object", "properties": {}}},
+                ]}}]
+            if method == "tools/call":
+                if expire_next_call["flag"]:
+                    expire_next_call["flag"] = False
+                    return 404, [{"error": {"message": "Session expired"}}]
+                return 200, [{"id": body["id"], "result": {"content": [{"type": "text", "text": SEARCH_REPLY}]}}]
+            raise AssertionError(f"unexpected method {method}")
+
+        with mock.patch.object(FirecrawlMcp, "_post", fake_post):
+            c1 = FirecrawlMcp(api_key="fc-test-key", tools=("firecrawl_search",))
+            c1.connect()
+            self.assertEqual(rpc_methods, ["initialize", "notifications/initialized", "tools/list"])
+            self.assertEqual(c1.connect_ms, 33)
+            self.assertEqual(c1.session_id, "sess-1")
+
+            # Second instance reuses cached specs & session with zero handshake RPCs.
+            c2 = FirecrawlMcp(api_key="fc-test-key", tools=("firecrawl_search",))
+            c2.connect()
+            self.assertEqual(len(rpc_methods), 3)
+            self.assertEqual(c2.connect_ms, 0)
+            self.assertEqual(c2.session_id, "sess-1")
+
+            # Expired cached session triggers one transparent reconnect and succeeds.
+            expire_next_call["flag"] = True
+            res = c2.call("firecrawl_search", {"query": "workday"})
+            self.assertFalse(res.is_error)
+            self.assertEqual(c2.session_id, "sess-2")
+            self.assertEqual(c2.connect_ms, 33)
+            self.assertEqual(
+                rpc_methods,
+                [
+                    "initialize", "notifications/initialized", "tools/list",
+                    "tools/call",
+                    "initialize", "notifications/initialized", "tools/list",
+                    "tools/call",
+                ],
+            )
+
+    def test_c6_metadata_credits_extraction_and_missing_credits_warning(self):
+        # Root, metadata, data.metadata, and data.alexandria[].metadata
+        self.assertEqual(agent._mcp_credits(json.dumps({"metadata": {"creditsUsed": 3}}), "firecrawl_scrape"), 3.0)
+        self.assertEqual(agent._mcp_credits(json.dumps({"data": {"metadata": {"creditsUsed": 4}}}), "firecrawl_scrape"), 4.0)
+        self.assertEqual(
+            agent._mcp_credits(
+                json.dumps({"data": {"alexandria": [{"metadata": {"creditsCost": 5}}, {"creditsUsed": 2}]}}),
+                "alexandria_library_read",
+            ),
+            7.0,
+        )
+        # Missing credits on paid variable tool sets missing_credits=True and warns + flags answer facts.
+        credits, missing = agent._mcp_credits_detail(
+            json.dumps({"data": {"alexandria": [{"records": [{"id": 1}]}]}}),
+            "alexandria_library_read",
+            n_hits=1,
+        )
+        self.assertEqual(credits, 0.0)
+        self.assertTrue(missing)
+
+        backend = search.FirecrawlMcpBackend()
+        backend._client = FakeMcp(backend, [
+            {"text": json.dumps({"data": {"alexandria": [{"records": [{"id": 1}]}]}})},
+        ], connect_ms=42)
+        llm = FakeLlm([
+            [("alexandria_library_read", {"calls": [{"provider": "dev", "capability": "a"}]})],
+            [],
+        ])
+        question_row = json.loads((answer.HERE.parent / "data" / "questions.jsonl").read_text().splitlines()[0])
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            mock.patch.object(agent, "get_backend", return_value=backend),
+            mock.patch.object(answer, "make_llm_client", return_value=llm),
+        ):
+            warnings.simplefilter("always")
+            out = answer.answer(question_row, "firecrawl_mcp+search_only", dry=False)
+        self.assertTrue(any("without reported credits" in str(w.message) for w in caught))
+        self.assertTrue(out["facts"].get("vendor_cost_incomplete"))
+        # C5: honest connect latency included in search_ms (7ms tool call + 42ms connect = 49ms)
+        self.assertEqual(out["facts"]["mcp_connect_ms"], 42)
+        self.assertEqual(out["facts"]["search_ms"], 49)
+
+    def test_c7_sse_parsing_unicode_separators_keepalives_and_keyless_auth_error(self):
+        # U+2028 / U+2029 inside JSON string + CRLF + non-JSON keepalives + [DONE]
+        sse = (
+            ": keepalive comment\r\n"
+            "event: message\r\n"
+            "data: [DONE]\r\n"
+            "data: not-json-heartbeat\r\n"
+            'data: {"id": 1, "result": {"text": "line1\u2028line2\u2029line3"}}\r\n\r\n'
+        )
+        msgs = parse_sse_messages(sse)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["result"]["text"], "line1\u2028line2\u2029line3")
+
+        # Keyless 3-tool response on HTTP 200 raises McpAuthError -> auth_configuration (401)
+        def fake_keyless_post(self_client, body):
+            method = body.get("method", "")
+            self_client._last_post_ms = 5
+            if method == "initialize":
+                return 200, [{"id": body["id"], "result": {"instructions": "keyless"}}]
+            if method == "notifications/initialized":
+                return 202, [{}]
+            if method == "tools/list":
+                return 200, [{"id": body["id"], "result": {"tools": [
+                    {"name": "firecrawl_search", "description": "s"},
+                    {"name": "firecrawl_scrape", "description": "s"},
+                    {"name": "firecrawl_parse", "description": "s"},
+                ]}}]
+            raise AssertionError(method)
+
+        with mock.patch.object(FirecrawlMcp, "_post", fake_keyless_post):
+            client = FirecrawlMcp(api_key="fc-bad-key")
+            with self.assertRaises(McpAuthError):
+                client.connect()
+
+        # Verify run_agent records McpAuthError as auth_configuration + HTTP 401
+        backend = search.FirecrawlMcpBackend()
+        bad_client = FirecrawlMcp(api_key="fc-bad-key")
+        backend._client = bad_client
+        with (
+            mock.patch.object(FirecrawlMcp, "_post", fake_keyless_post),
+            mock.patch.object(agent, "get_backend", return_value=backend),
+        ):
+            run = agent.run_agent(
+                "q",
+                client=FakeLlm([]),
+                backend_name="firecrawl_mcp",
+                model="gpt-6-sol",
+                reasoning_effort="medium",
+                max_turns=4,
+                max_searches=2,
+                max_fetches=0,
+                max_results=8,
+                system="s",
+                allow_search=True,
+                allow_fetch=False,
+                text_format={"type": "text"},
+            )
+        self.assertIsNotNone(run.error)
+        self.assertEqual(run.searches[0].failure_class, "auth_configuration")
+        self.assertEqual(run.searches[0].http_status, 401)
+
+    def test_c8_probe_and_answer_record_mcp_schema_and_instruction_hashes(self):
+        c1 = FirecrawlMcp(api_key="fc-k1", tools=("firecrawl_search",))
+        c1.instructions = "Instructions v1"
+        c1._specs = [{"name": "firecrawl_search", "description": "Desc v1", "inputSchema": {"type": "object"}}]
+        fp1 = c1.fingerprint()
+        self.assertEqual(len(fp1["mcp_instructions_sha256"]), 64)
+        self.assertEqual(len(fp1["mcp_tools_sha256"]), 64)
+
+        c2 = FirecrawlMcp(api_key="fc-k1", tools=("firecrawl_search",))
+        c2.instructions = "Instructions v2"
+        c2._specs = [{"name": "firecrawl_search", "description": "Desc v2", "inputSchema": {"type": "object"}}]
+        fp2 = c2.fingerprint()
+        self.assertNotEqual(fp1["mcp_instructions_sha256"], fp2["mcp_instructions_sha256"])
+        self.assertNotEqual(fp1["mcp_tools_sha256"], fp2["mcp_tools_sha256"])
+
+        # Offline probe stays deterministic and lists mcp_url/mcp_tools/hash keys; live_mcp=True populates hashes.
+        offline = answer.probe("firecrawl_mcp+search_only")
+        self.assertEqual(offline["mcp_url"], "https://mcp.firecrawl.dev/v2/mcp")
+        self.assertIn("mcp_instructions_sha256", offline)
+        self.assertIn("mcp_tools_sha256", offline)
+        self.assertIsNone(offline["mcp_instructions_sha256"])
+
+        live_backend = search.FirecrawlMcpBackend()
+        live_backend._client = FakeMcp(live_backend, [])
+        real_get_backend = search.get_backend
+        calls = {"n": 0}
+
+        def get_backend_side_effect(name):
+            calls["n"] += 1
+            return live_backend if calls["n"] == 2 else real_get_backend(name)
+
+        with mock.patch.object(search, "get_backend", side_effect=get_backend_side_effect):
+            live_probed = answer.probe("firecrawl_mcp+search_only", live_mcp=True)
+        self.assertEqual(live_probed["mcp_instructions_sha256"], "a" * 64)
+        self.assertEqual(live_probed["mcp_tools_sha256"], "b" * 64)
 
     def test_search_only_omits_scrape_and_http_503_is_vendor_fault(self):
         run, llm, backend = run_lane(
@@ -359,15 +629,12 @@ class TestFirecrawlMcp(unittest.TestCase):
             agent._mcp_credits("summary text", "firecrawl_search", raw={"structuredContent": {"creditsUsed": 6}}),
             6.0,
         )
-        # Developer Index fallback: 2 credits per 10 results rounded up, 0 when empty
         self.assertEqual(agent._mcp_credits("some markdown", "firecrawl_developer_search", arguments={"k": 8}, n_hits=3), 2.0)
         self.assertEqual(agent._mcp_credits("some markdown", "firecrawl_developer_search", arguments={"k": 20}, n_hits=12), 4.0)
         self.assertEqual(agent._mcp_credits("(no results)", "firecrawl_developer_search", arguments={"k": 10}, n_hits=0), 0.0)
-        # Scrape fallback: 1 credit
         self.assertEqual(agent._mcp_credits("# Page", "firecrawl_scrape", n_hits=1), 1.0)
 
     def test_answer_exact_billing_probe_digest_and_latency_replay(self):
-        # 1. End-to-end answer() billing with mocked LLM and MCP backend
         backend = search.FirecrawlMcpBackend()
         backend._client = FakeMcp(backend, [
             {"text": "catalogue listing"},
@@ -390,10 +657,11 @@ class TestFirecrawlMcp(unittest.TestCase):
         ):
             out = answer.answer(question_row, "firecrawl_mcp+search_and_fetch", dry=False)
         self.assertEqual(out["status"], "ok")
-        # 0 (catalogue) + 2 (search) + 5 (alexandria_read) + 1 (scrape) = 8 credits * $0.00083 = $0.00664
         self.assertAlmostEqual(out["facts"]["vendor_cost_usd"], round(8 * 0.00083, 6))
+        self.assertEqual(out["facts"]["mcp_instructions_sha256"], "a" * 64)
+        self.assertEqual(out["facts"]["mcp_tools_sha256"], "b" * 64)
+        self.assertNotIn("vendor_cost_incomplete", out["facts"])
 
-        # 2. probe() and digest() work offline for both arms and capture mcp_tools
         for arm in ("firecrawl_mcp+search_only", "firecrawl_mcp+search_and_fetch"):
             probed = answer.probe(arm)
             self.assertEqual(probed["mcp_tools"], list(backend.tools))
@@ -401,7 +669,6 @@ class TestFirecrawlMcp(unittest.TestCase):
             self.assertEqual(probed["sent"][0]["url"], "https://mcp.firecrawl.dev/v2/mcp")
             self.assertEqual(len(answer.digest(arm)), 64)
 
-        # 3. latency.timed_call replays recorded MCP JSON queries cleanly
         replay_backend = search.FirecrawlMcpBackend()
         replay_backend._client = FakeMcp(replay_backend, [
             {"text": DEV_REPLY_TEXT, "raw": DEV_REPLY_RAW},

@@ -84,9 +84,10 @@ def _run(text: str, setup: str | None, search: bool, fetch: bool, system: str, c
     )
 
 
-def probe(setup: str) -> dict:
+def probe(setup: str, *, live_mcp: bool = False) -> dict:
     """The request this arm sends for a fixed query (and a fixed fetch), recorded offline, plus its tool schema, a
-    digest of the answer-path code and the versions of the packages that code imports."""
+    digest of the answer-path code and the versions of the packages that code imports. Pass `live_mcp=True` on an
+    MCP setup to also connect live and record SHA-256 hashes of remote `tools/list` schemas and `instructions`."""
     files = sorted(_imported(HERE / "answer.py"))
     answer_path = {"code": _code_digest(files), "packages": _packages(files)}
     if ARMS[setup][1] == "no_search":
@@ -116,7 +117,15 @@ def probe(setup: str) -> dict:
                 pass
             except Exception as exc:  # noqa: BLE001
                 sent.append({"raises": f"{type(exc).__name__}: {exc}"})
-    mcp_meta = {"mcp_tools": list(backend.tools)} if hasattr(backend, "mcp_tools") else {}
+    mcp_meta: dict = {}
+    if hasattr(backend, "mcp_tools"):
+        fp = {"mcp_instructions_sha256": None, "mcp_tools_sha256": None}
+        if live_mcp:
+            load_environment()
+            live_backend = vendors.get_backend(ARMS[setup][0])
+            live_backend.mcp_tools(_mode(setup)[1])
+            fp = live_backend.mcp_fingerprint()
+        mcp_meta = {"mcp_url": backend.url, "mcp_tools": list(backend.tools), **fp}
     return {"tool": agent._search_tool(backend), **mcp_meta, "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
 
 
@@ -308,16 +317,24 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     llm_cost = (plain * per_mtok["input"] + cached * per_mtok["cached_input"]
                 + write_30m * per_mtok["cache_write_30m"] + write_12h * per_mtok["cache_write_12h"]
                 + run.llm_completion_tokens * per_mtok["output"]) / 1e6
+    missing_credits = any(
+        notice.get("type") == "missing_credits"
+        for call in run.searches
+        for notice in (call.notices or [])
+    )
     cost_facts = {
         "llm_cost_usd": round(llm_cost, 6),
         "vendor_cost_usd": round(vendor_cost, 6),
         "llm_ms": run.llm_ms,
-        "search_ms": sum(call.latency_ms for call in run.searches),
+        "search_ms": sum(call.latency_ms for call in run.searches) + run.mcp_connect_ms,
         "fetch_ms": sum(call.latency_ms for call in run.fetches),
         "input_tokens": run.llm_prompt_tokens,
         "cached_input_tokens": cached,
         "cache_write_tokens": write_30m + write_12h,
         "output_tokens": run.llm_completion_tokens,
+        **({"mcp_connect_ms": run.mcp_connect_ms} if run.mcp_connect_ms or run.mcp_fingerprint else {}),
+        **({k: v for k, v in run.mcp_fingerprint.items() if v is not None} if run.mcp_fingerprint else {}),
+        **({"vendor_cost_incomplete": True} if missing_credits else {}),
     }
     # run.error is set by a model failure or cut-off reply, or by a search failure the harness leaves unscored (search.py
     # UNSCORED_FAILURES: ours, or an outage at the vendor); the runner asks such an answer again. The agent stops at the

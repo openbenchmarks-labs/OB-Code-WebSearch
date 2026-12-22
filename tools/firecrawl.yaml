@@ -14,7 +14,7 @@ setups:
       answer_usd: {expected: 0.0496, max: 0.075, source: "17 Nov val run, 322 answers per mode, search_only 4.72 billed searches, search_and_fetch 3.96 searches + 2.51 fetches", date: 2026-11-23}
   firecrawl_mcp:
     mode: [search_only, search_and_fetch]
-    note: "Firecrawl Scout + Alexandria via hosted MCP (https://mcp.firecrawl.dev/v2/mcp): exposes firecrawl_search (without scrapeOptions), firecrawl_developer_search (Developer Index), alexandria_library_search (free catalogue browsing, capped at max_searches), alexandria_library_read (typed Alexandria provider reads), plus firecrawl_scrape in search_and_fetch mode only. Each paid data call counts as one search, each firecrawl_scrape counts as one fetch, and every call is billed from exact reported credits (or documented list-credit fallbacks) at the Standard annual rate ($0.00083/credit)."
+    note: "Firecrawl Scout + Alexandria via hosted MCP (https://mcp.firecrawl.dev/v2/mcp): exposes firecrawl_search (without scrapeOptions, limit defaulted/clamped to results_per_search), firecrawl_developer_search (Developer Index, k defaulted/clamped to results_per_search), alexandria_library_search (free catalogue browsing, capped at max_searches), alexandria_library_read (typed Alexandria provider reads, charged len(calls) against max_searches), plus firecrawl_scrape in search_and_fetch mode only. Every call is billed from exact reported credits (or documented list-credit fallbacks) at the Standard annual rate ($0.00083/credit)."
     mcp_tools:
       - firecrawl_search
       - firecrawl_developer_search

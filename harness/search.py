@@ -23,7 +23,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
-from .firecrawl_mcp import DEFAULT_TOOLS, PROTOCOL_VERSION, FirecrawlMcp, McpCall
+from .firecrawl_mcp import DEFAULT_TOOLS, PROTOCOL_VERSION, FirecrawlMcp, McpAuthError, McpCall, mcp_url_from_env, parse_sse_messages
 
 _NIMBLE_SEARCH_URL = "https://sdk.nimbleway.com/v2/search"
 _NIMBLE_EXTRACT_URL = "https://sdk.nimbleway.com/v2/extract"
@@ -1040,8 +1040,19 @@ class _McpClient(FirecrawlMcp):
             "MCP-Protocol-Version": PROTOCOL_VERSION,
             **({"Mcp-Session-Id": self.session_id} if self.session_id else {}),
         }
-        payload, meta = vendor_call(self.backend, "POST", self.url, headers=headers, json_body=body,
-                                    timeout=self.timeout)
+        try:
+            payload, meta = vendor_call(self.backend, "POST", self.url, headers=headers, json_body=body,
+                                        timeout=self.timeout)
+        except requests.HTTPError as exc:
+            # If a cached session expired with HTTP 404 on tools/call, hand the status back to FirecrawlMcp.call()
+            # so it can transparently reconnect once and retry.
+            resp = getattr(exc, "response", None)
+            if (resp is not None and resp.status_code == 404 and self._from_cache
+                    and self.session_id and body.get("method") == "tools/call"):
+                self._last_post_ms = (getattr(exc, "vendor_meta", None) or {}).get("http_ms")
+                return 404, [{"error": {"message": "MCP session expired"}}]
+            raise
+        self._last_post_ms = meta.get("http_ms")
         replied = {name.lower(): value for name, value in meta["response"]["headers"].items()}
         self.session_id = replied.get("mcp-session-id", self.session_id)
         return meta["http_status"], payload if isinstance(payload, list) else [payload]
@@ -1066,6 +1077,16 @@ class FirecrawlMcpBackend:
         self._client: _McpClient | None = None
 
     @property
+    def url(self) -> str:
+        if self._client is not None:
+            return self._client.url
+        return mcp_url_from_env()
+
+    @property
+    def connect_ms(self) -> int:
+        return int(getattr(self._client, "connect_ms", 0)) if self._client is not None else 0
+
+    @property
     def client(self) -> _McpClient:
         if self._client is None:
             # from_env reads FIRECRAWL_API_KEY (the probe fakes it by FirecrawlSearch's literal) and FIRECRAWL_MCP_URL.
@@ -1077,6 +1098,11 @@ class FirecrawlMcpBackend:
 
     def mcp_instructions(self, *, allow_fetch: bool = True) -> str:
         return self.client.system_instructions(allow_fetch=allow_fetch)
+
+    def mcp_fingerprint(self) -> dict[str, str | None]:
+        if self._client is not None and hasattr(self._client, "fingerprint"):
+            return self._client.fingerprint()
+        return {"mcp_instructions_sha256": None, "mcp_tools_sha256": None}
 
     def tool_kind(self, name: str) -> str:
         """What a call of this tool is charged as: a `fetch`, free `catalogue` browsing, or a `search`."""
@@ -2063,9 +2089,9 @@ def vendor_request(
     decode_error = False
     try:
         if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
-            # MCP streamable HTTP (Firecrawl's MCP server): each JSON-RPC message is one `data:` line.
-            payload: Any = [json.loads(line[5:]) for line in response.text.splitlines()
-                            if line.startswith("data:") and line[5:].strip()]
+            # MCP streamable HTTP (Firecrawl's MCP server): split strictly on LF (never str.splitlines, which breaks
+            # on U+2028/U+2029 inside JSON strings) and skip non-JSON keepalives/sentinels (e.g. `data: [DONE]`).
+            payload: Any = parse_sse_messages(response.text)
         else:
             payload = response.json() if response.content else {}
     except ValueError:
@@ -2099,6 +2125,8 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     transport: a timeout or a reset."""
     if not error:
         return None
+    if error.startswith("McpAuthError:"):
+        return "auth_configuration"
     if not meta.get("request"):
         return "local_error"
     status = meta.get("http_status")

@@ -9,9 +9,12 @@ Firecrawl's Standard annual credit rate. Only the standard library is used so ev
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,8 +34,73 @@ DEFAULT_TOOLS = (
 # Catalogue browsing returns contracts, not data, and is free; it is not charged against the search budget.
 FREE_TOOLS = ("alexandria_library_search",)
 FETCH_TOOLS = ("firecrawl_scrape",)
+# Hosted keyless sessions only list these 3 tools; missing authenticated tools on HTTP 200 means a bad/unauthorized key.
+KEYLESS_TOOLS = frozenset({"firecrawl_search", "firecrawl_scrape", "firecrawl_parse"})
+AUTH_REQUIRED_TOOLS = frozenset({
+    "firecrawl_developer_search",
+    "alexandria_library_search",
+    "alexandria_library_read",
+    "people_company_search",
+    "people_company_enrich",
+})
 PROTOCOL_VERSION = "2025-03-26"
 MAX_TOOL_DESCRIPTION = 1024  # OpenAI function-tool description limit
+
+# Thread-safe cache of initialized MCP specs, instructions, hashes, and optional session ID keyed by
+# (url, api_key_digest, tools) so repeated questions reuse specs/sessions without repeating 3 handshake RPCs.
+_SPEC_CACHE_LOCK = threading.Lock()
+_SPEC_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+
+
+class McpAuthError(RuntimeError):
+    """Raised when the MCP server refuses auth or falls back to a keyless tool list without authenticated tools."""
+
+
+def clear_mcp_cache() -> None:
+    """Clear the process-level MCP spec/session cache (useful in tests)."""
+    with _SPEC_CACHE_LOCK:
+        _SPEC_CACHE.clear()
+
+
+def mcp_url_from_env() -> str:
+    return os.environ.get("FIRECRAWL_MCP_URL") or DEFAULT_URL
+
+
+def _cache_key(url: str, api_key: str, tools: tuple[str, ...]) -> tuple[str, str, tuple[str, ...]]:
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return (url, key_hash, tuple(tools))
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_json(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def parse_sse_messages(raw: str) -> list[dict[str, Any]]:
+    """Parse JSON-RPC objects from an SSE body.
+
+    Splits strictly on LF after CRLF/CR normalization (never str.splitlines(), which splits on U+2028/U+2029
+    inside JSON strings) and skips non-JSON keepalive/sentinel lines such as `data: [DONE]`.
+    """
+    messages: list[dict[str, Any]] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            messages.extend(item for item in parsed if isinstance(item, dict))
+        elif isinstance(parsed, dict):
+            messages.append(parsed)
+    return messages
 
 
 def _normalize_description(spec: dict[str, Any]) -> str:
@@ -55,18 +123,24 @@ def _sanitize_parameters(tool_name: str, input_schema: dict[str, Any] | None) ->
     Strips `$schema` and removes `scrapeOptions` from `firecrawl_search` so `search_only` never scrapes pages
     and `search_and_fetch` routes every page fetch through `firecrawl_scrape` under `max_fetches`.
     """
-    parameters = dict(input_schema or {"type": "object", "properties": {}})
+    parameters = copy.deepcopy(input_schema) if isinstance(input_schema, dict) else {"type": "object", "properties": {}}
     parameters.pop("$schema", None)
     if tool_name == "firecrawl_search":
         props = parameters.get("properties")
         if isinstance(props, dict) and "scrapeOptions" in props:
-            props = dict(props)
             props.pop("scrapeOptions", None)
-            parameters["properties"] = props
         req = parameters.get("required")
         if isinstance(req, list) and "scrapeOptions" in req:
             parameters["required"] = [field for field in req if field != "scrapeOptions"]
     return parameters
+
+
+def _looks_like_session_expired(status: int, reply: dict[str, Any]) -> bool:
+    if status == 404:
+        return True
+    err = reply.get("error")
+    msg = (err.get("message") if isinstance(err, dict) else str(err or "")).lower()
+    return "session" in msg and any(w in msg for w in ("expired", "not found", "invalid", "unknown"))
 
 
 @dataclass
@@ -91,8 +165,13 @@ class FirecrawlMcp:
     # The server's own guidance for the model, from the initialize reply. The MCP spec says a client may add it to
     # its system prompt; it is what tells the agent when to use Developer Index or an Alexandria data provider.
     instructions: str = ""
+    connect_ms: int = 0
+    instructions_sha256: str | None = None
+    tools_sha256: str | None = None
     _specs: list[dict[str, Any]] = field(default_factory=list)
     _next_id: int = 0
+    _last_post_ms: int | None = None
+    _from_cache: bool = False
 
     @classmethod
     def from_env(cls, tools: tuple[str, ...] | list[str] | None = None, **kwargs: Any) -> "FirecrawlMcp":
@@ -113,6 +192,7 @@ class FirecrawlMcp:
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        started = time.perf_counter()
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 status = resp.status
@@ -121,17 +201,17 @@ class FirecrawlMcp:
                     self.session_id = sid
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
+            self._last_post_ms = int((time.perf_counter() - started) * 1000)
             raw = exc.read().decode("utf-8", errors="replace")
             return exc.code, [{"error": {"message": raw[:800]}}]
-        messages: list[dict[str, Any]] = []
-        for line in raw.splitlines():
-            if line.startswith("data:"):
-                payload = line[5:].strip()
-                if payload:
-                    messages.append(json.loads(payload))
+        self._last_post_ms = int((time.perf_counter() - started) * 1000)
+        messages = parse_sse_messages(raw)
         if not messages and raw.strip():
-            parsed = json.loads(raw)
-            messages = parsed if isinstance(parsed, list) else [parsed]
+            try:
+                parsed = json.loads(raw)
+                messages = parsed if isinstance(parsed, list) else [parsed]
+            except json.JSONDecodeError:
+                messages = []
         return status, messages
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -142,25 +222,81 @@ class FirecrawlMcp:
                 return status, message
         return status, {"error": {"message": "no JSON-RPC reply"}}
 
-    def connect(self) -> None:
-        if self._specs:
+    def _post_timed(self, fn: Any) -> Any:
+        self._last_post_ms = None
+        started = time.perf_counter()
+        out = fn()
+        ms = self._last_post_ms if self._last_post_ms is not None else int((time.perf_counter() - started) * 1000)
+        self.connect_ms += max(0, int(ms))
+        return out
+
+    def connect(self, *, force: bool = False) -> None:
+        if self._specs and not force:
             return
-        status, reply = self._rpc("initialize", {
+        ck = _cache_key(self.url, self.api_key, self.tools)
+        if not force:
+            with _SPEC_CACHE_LOCK:
+                cached = _SPEC_CACHE.get(ck)
+            if cached is not None:
+                self.instructions = cached["instructions"]
+                self._specs = copy.deepcopy(cached["specs"])
+                self.session_id = cached["session_id"]
+                self.instructions_sha256 = cached["instructions_sha256"]
+                self.tools_sha256 = cached["tools_sha256"]
+                self._from_cache = True
+                return
+        self.session_id = None
+        self._from_cache = False
+        status, reply = self._post_timed(lambda: self._rpc("initialize", {
             "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
             "clientInfo": {"name": "openbenchmarks-harness", "version": "1"},
-        })
+        }))
         if "result" not in reply:
-            raise RuntimeError(f"MCP initialize failed (HTTP {status}): {reply.get('error')}")
+            err = reply.get("error")
+            if status in (401, 403):
+                raise McpAuthError(f"MCP initialize unauthorized (HTTP {status}): {err}")
+            raise RuntimeError(f"MCP initialize failed (HTTP {status}): {err}")
         self.instructions = str(reply["result"].get("instructions") or "")
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        status, reply = self._rpc("tools/list")
+        self._post_timed(lambda: self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        status, reply = self._post_timed(lambda: self._rpc("tools/list"))
         if "result" not in reply:
-            raise RuntimeError(f"MCP tools/list failed (HTTP {status}): {reply.get('error')}")
-        listed = {tool["name"]: tool for tool in reply["result"].get("tools", [])}
+            err = reply.get("error")
+            if status in (401, 403):
+                raise McpAuthError(f"MCP tools/list unauthorized (HTTP {status}): {err}")
+            raise RuntimeError(f"MCP tools/list failed (HTTP {status}): {err}")
+        listed = {tool["name"]: tool for tool in reply["result"].get("tools", []) if isinstance(tool, dict) and "name" in tool}
         missing = [name for name in self.tools if name not in listed]
         if missing:
+            # Hosted MCP falls back to the 3-tool keyless profile on HTTP 200 when an API key is invalid or lacks
+            # Alexandria/authenticated team access; classify as auth_configuration rather than response_processing.
+            if any(name in AUTH_REQUIRED_TOOLS for name in missing) or set(listed).issubset(KEYLESS_TOOLS):
+                raise McpAuthError(
+                    f"MCP server did not list authenticated tools {missing} (HTTP {status}; "
+                    f"verify FIRECRAWL_API_KEY and team Alexandria access); listed: {sorted(listed)}"
+                )
             raise RuntimeError(f"MCP server does not list {missing}; listed: {sorted(listed)}")
         self._specs = [listed[name] for name in self.tools]
+        self.instructions_sha256 = _sha256_text(self.instructions)
+        self.tools_sha256 = _sha256_json(self._specs)
+        with _SPEC_CACHE_LOCK:
+            _SPEC_CACHE[ck] = {
+                "instructions": self.instructions,
+                "specs": copy.deepcopy(self._specs),
+                "session_id": self.session_id,
+                "instructions_sha256": self.instructions_sha256,
+                "tools_sha256": self.tools_sha256,
+            }
+
+    def fingerprint(self) -> dict[str, str | None]:
+        """SHA-256 hashes of the remote MCP server's instructions and exposed tools/list schemas."""
+        if self._specs and self.tools_sha256 is None:
+            self.tools_sha256 = _sha256_json(self._specs)
+        if (self.instructions or self._specs) and self.instructions_sha256 is None:
+            self.instructions_sha256 = _sha256_text(self.instructions)
+        return {
+            "mcp_instructions_sha256": self.instructions_sha256,
+            "mcp_tools_sha256": self.tools_sha256,
+        }
 
     # ---- what the model sees ---------------------------------------------------------------------------------
     def tool_specs(self, *, allow_fetch: bool = True) -> list[dict[str, Any]]:
@@ -211,6 +347,12 @@ class FirecrawlMcp:
             clean_args.pop("scrapeOptions", None)
         started = time.perf_counter()
         status, reply = self._rpc("tools/call", {"name": name, "arguments": clean_args})
+        # If a cached MCP session expired, transparently reconnect once and retry the call.
+        if "result" not in reply and self._from_cache and self.session_id and _looks_like_session_expired(status, reply):
+            with _SPEC_CACHE_LOCK:
+                _SPEC_CACHE.pop(_cache_key(self.url, self.api_key, self.tools), None)
+            self.connect(force=True)
+            status, reply = self._rpc("tools/call", {"name": name, "arguments": clean_args})
         elapsed = int((time.perf_counter() - started) * 1000)
         if "result" not in reply:
             message = (reply.get("error") or {}).get("message") or str(reply)[:800]

@@ -28,6 +28,7 @@ import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from . import agent
 from . import answer as hook
@@ -256,13 +257,17 @@ def replay(a: argparse.Namespace) -> int:
     if not (out_dir / "manifest.json").is_file():
         m["started"] = now()
         (out_dir / "manifest.json").write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
+    mcp_backends: dict[str, Any] = {}
     for s in setups:
         job = f"{out_dir.name}|{s}|warm-up|{uuid.uuid4().hex[:8]}"
         if not ledger.hold(job, price[s]):
             print(f"budget: the warm-up would pass budget_usd ({ledger.line()})")
             return 2
         try:
-            vendors.get_backend(s).search(hook.PROBE_QUERY, max_results=1)
+            backend = vendors.get_backend(s)
+            backend.search(hook.PROBE_QUERY, max_results=1)
+            if hasattr(backend, "call_tool"):
+                mcp_backends[s] = backend
             cost = price[s]
         except Exception as exc:  # noqa: BLE001 - a failed warm-up only leaves the first call to open the connection
             print(f"warm-up {s}: {type(exc).__name__}: {exc}"[:300])
@@ -274,10 +279,15 @@ def replay(a: argparse.Namespace) -> int:
             print(f"budget: the next call would pass budget_usd ({ledger.line()}); run again with --resume")
             summarize_calls(out_dir, setups)
             return 2
-        # a new backend per call, as each answer gets its own (a Parallel tool lane keeps one session per question);
-        # the connection to the host stays open across them
+        # Reuse initialized MCP backends across replayed calls so specs/sessions stay warm without repeating
+        # initialize/tools/list handshakes; other backends get a fresh instance per call over the pooled HTTP session.
+        backend = mcp_backends.get(s)
+        if backend is None:
+            backend = vendors.get_backend(s)
+            if hasattr(backend, "call_tool"):
+                mcp_backends[s] = backend
         row = {"step": step, "setup": s, "query_index": qi, "query": own[s][qi], "sent_at": now(),
-               **timed_call(vendors.get_backend(s), own[s][qi])}
+               **timed_call(backend, own[s][qi])}
         billed = (row["sent"] and row["status"] == "ok" and not row["unbilled"]
                   and (row["n_hits"] or hook.price(s).get("bills_empty")))
         row["cost_usd"] = price[s] if billed else 0.0
