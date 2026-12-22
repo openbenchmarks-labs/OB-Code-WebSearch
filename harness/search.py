@@ -11,14 +11,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.cookiejar import DefaultCookiePolicy
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import requests
+import yaml
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+from .firecrawl_mcp import DEFAULT_TOOLS, PROTOCOL_VERSION, FirecrawlMcp, McpAuthError, McpCall, mcp_url_from_env, parse_sse_messages
 
 _NIMBLE_SEARCH_URL = "https://sdk.nimbleway.com/v2/search"
 _NIMBLE_EXTRACT_URL = "https://sdk.nimbleway.com/v2/extract"
@@ -1019,6 +1024,116 @@ class FirecrawlDomains(FirecrawlSearch):
     site_lift: SiteLift = True
 
 
+@dataclass
+class _McpClient(FirecrawlMcp):
+    """FirecrawlMcp over vendor_call: each JSON-RPC request leaves its meta on the backend, as every other vendor's
+    HTTP call does, so the agent's records and the offline probe see it. An HTTP failure raises like any vendor
+    call; the client only sees the server's replies, which it sends as SSE `data:` lines (vendor_request parses them)."""
+
+    backend: Any = None
+
+    def _post(self, body: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {self.api_key}",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+            **({"Mcp-Session-Id": self.session_id} if self.session_id else {}),
+        }
+        try:
+            payload, meta = vendor_call(self.backend, "POST", self.url, headers=headers, json_body=body,
+                                        timeout=self.timeout)
+        except requests.HTTPError as exc:
+            # If a cached session expired with HTTP 404 on tools/call, hand the status back to FirecrawlMcp.call()
+            # so it can transparently reconnect once and retry.
+            resp = getattr(exc, "response", None)
+            if (resp is not None and resp.status_code == 404 and self._from_cache
+                    and self.session_id and body.get("method") == "tools/call"):
+                self._last_post_ms = (getattr(exc, "vendor_meta", None) or {}).get("http_ms")
+                return 404, [{"error": {"message": "MCP session expired"}}]
+            raise
+        self._last_post_ms = meta.get("http_ms")
+        replied = {name.lower(): value for name, value in meta["response"]["headers"].items()}
+        self.session_id = replied.get("mcp-session-id", self.session_id)
+        return meta["http_status"], payload if isinstance(payload, list) else [payload]
+
+
+class FirecrawlMcpBackend:
+    """Firecrawl's hosted MCP server (Scout + Alexandria) as the agent's tool set: the model gets the server's own
+    tools, names, descriptions and schemas (`mcp_tools` in tools/firecrawl.yaml, default firecrawl_mcp.DEFAULT_TOOLS:
+    web search, Developer Index search, page scrape in search_and_fetch mode only, and Alexandria library search and
+    read) and picks which to call; agent.run_agent charges each paid data call as one search, each scrape as one fetch,
+    and free catalogue browsing as nothing (capped at max_searches). `search` and `fetch` are the same two tools for
+    warm_up and the offline probe."""
+
+    name = "firecrawl_mcp"
+    last_meta: dict[str, Any] | None = None
+
+    def __init__(self) -> None:
+        entry = setup_entry(self.name)
+        self.tools = tuple(entry.get("mcp_tools") or DEFAULT_TOOLS)
+        pricing = entry.get("pricing") or {}
+        self.usd_per_credit = float(pricing.get("usd_per_credit") or 0.00083)
+        self._client: _McpClient | None = None
+
+    @property
+    def url(self) -> str:
+        if self._client is not None:
+            return self._client.url
+        return mcp_url_from_env()
+
+    @property
+    def connect_ms(self) -> int:
+        return int(getattr(self._client, "connect_ms", 0)) if self._client is not None else 0
+
+    @property
+    def client(self) -> _McpClient:
+        if self._client is None:
+            # from_env reads FIRECRAWL_API_KEY (the probe fakes it by FirecrawlSearch's literal) and FIRECRAWL_MCP_URL.
+            self._client = _McpClient.from_env(tools=self.tools, backend=self)
+        return self._client
+
+    def mcp_tools(self, allow_fetch: bool) -> list[dict[str, Any]]:
+        return self.client.tool_specs(allow_fetch=allow_fetch)
+
+    def mcp_instructions(self, *, allow_fetch: bool = True) -> str:
+        return self.client.system_instructions(allow_fetch=allow_fetch)
+
+    def mcp_fingerprint(self) -> dict[str, str | None]:
+        if self._client is not None and hasattr(self._client, "fingerprint"):
+            return self._client.fingerprint()
+        return {"mcp_instructions_sha256": None, "mcp_tools_sha256": None}
+
+    def tool_kind(self, name: str) -> str:
+        """What a call of this tool is charged as: a `fetch`, free `catalogue` browsing, or a `search`."""
+        return "fetch" if self.client.is_fetch(name) else "catalogue" if self.client.is_free(name) else "search"
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> McpCall:
+        return self.client.call(name, arguments)
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+        reply = self.call_tool("firecrawl_search", {"query": query, "limit": max_results})
+        if reply.is_error:
+            raise RuntimeError(reply.error)
+        return parse_firecrawl_hits(json.loads(reply.text), max_results=max_results)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        del objective
+        reply = self.call_tool("firecrawl_scrape", {"url": url, "formats": ["markdown"]})
+        if reply.is_error:
+            raise RuntimeError(reply.error)
+        return parse_firecrawl_scrape(json.loads(reply.text), url=url)
+
+
+def setup_entry(name: str) -> dict[str, Any]:
+    """The setup's entry in tools/*.yaml."""
+    for path in (Path(__file__).resolve().parent.parent / "tools").glob("*.yaml"):
+        setups = yaml.safe_load(path.read_text()).get("setups") or {}
+        if name in setups:
+            return setups[name]
+    return {}
+
+
 class TinyfishSearch(IntentTool):
     """TinyFish Search + Fetch.
 
@@ -1973,7 +2088,12 @@ def vendor_request(
     http_ms = int((time.perf_counter() - started) * 1000 - opened_ms)
     decode_error = False
     try:
-        payload: Any = response.json() if response.content else {}
+        if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+            # MCP streamable HTTP (Firecrawl's MCP server): split strictly on LF (never str.splitlines, which breaks
+            # on U+2028/U+2029 inside JSON strings) and skip non-JSON keepalives/sentinels (e.g. `data: [DONE]`).
+            payload: Any = parse_sse_messages(response.text)
+        else:
+            payload = response.json() if response.content else {}
     except ValueError:
         decode_error = True
         payload = {"raw": response.text or ""}
@@ -2005,6 +2125,8 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
     transport: a timeout or a reset."""
     if not error:
         return None
+    if error.startswith("McpAuthError:"):
+        return "auth_configuration"
     if not meta.get("request"):
         return "local_error"
     status = meta.get("http_status")
@@ -2094,6 +2216,7 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "parallel_advanced_tool": ParallelAdvancedTool,
     "firecrawl": FirecrawlSearch,
     "firecrawl_domains": FirecrawlDomains,
+    "firecrawl_mcp": FirecrawlMcpBackend,
     "exa_auto": ExaSearch,
     "exa_auto_domains": ExaAutoDomains,
     "exa_fast": ExaFast,

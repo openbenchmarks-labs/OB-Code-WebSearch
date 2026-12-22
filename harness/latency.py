@@ -28,7 +28,9 @@ import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from . import agent
 from . import answer as hook
 from . import search as vendors
 
@@ -121,7 +123,7 @@ def load_own(sources: list[Path], setups: list[str] | None, n: int) -> tuple[dic
                 continue
             queries = own.setdefault(setup, [])
             for c in (r.get("calls") or {}).get("search") or []:
-                if c.get("query") and len(queries) < n:
+                if c.get("query") and c.get("queries", 1) > 0 and len(queries) < n:
                     queries.append(c["query"])
                     newest = max(newest, r["ended"])
     own = {s: q for s, q in own.items() if q}
@@ -152,23 +154,36 @@ def plan(setups: list[str], n: int) -> list[tuple[int, str, int]]:
 
 
 def timed_call(backend, query: str) -> dict:
-    """One search as the agent sends it (agent._run_search): a lane with its own tool parameters sends the stored
-    request fields, the others the query text."""
+    """One search as the agent sends it (agent._run_search or agent._run_mcp): an MCP lane replays its recorded tool
+    and arguments, a lane with its own tool parameters sends the stored request fields, and the others the query text."""
     max_results = hook.CONFIG["limits"]["results_per_search"]
     before = getattr(backend, "last_meta", None)
+    n_hits = 0
     try:
-        if getattr(backend, "tool_parameters", None):
+        if hasattr(backend, "call_tool"):
+            parsed = json.loads(query)
+            if isinstance(parsed, dict) and "tool" in parsed and "arguments" in parsed:
+                reply = backend.call_tool(parsed["tool"], parsed["arguments"])
+                if reply.is_error:
+                    raise RuntimeError(reply.error or "MCP tool error")
+                n_hits = agent._mcp_hit_count(parsed["tool"], reply.text, reply.raw)
+            else:
+                hits = backend.search(query, max_results=max_results)
+                n_hits = len(hits)
+        elif getattr(backend, "tool_parameters", None):
             hits = backend.search_tool(json.loads(query), max_results=max_results, client_model=hook.CONFIG["model"])
+            n_hits = len(hits)
         else:
             hits = backend.search(query, max_results=max_results)
+            n_hits = len(hits)
         error = None
     except Exception as exc:  # noqa: BLE001 - a failed call is recorded, not raised
-        hits, error = [], f"{type(exc).__name__}: {exc}"
+        n_hits, error = 0, f"{type(exc).__name__}: {exc}"
     after = getattr(backend, "last_meta", None)
     meta = dict(after) if after is not None and after is not before else {}
     return {"status": "error" if error else "ok", "latency_ms": meta.get("http_ms"),
             "connect_ms": meta.get("connect_ms", 0), "http_status": meta.get("http_status"),
-            "n_hits": len(hits), "error": error[:300] if error else None, "sent": bool(meta.get("request")),
+            "n_hits": n_hits, "error": error[:300] if error else None, "sent": bool(meta.get("request")),
             "unbilled": bool(meta.get("unbilled"))}
 
 
@@ -242,13 +257,17 @@ def replay(a: argparse.Namespace) -> int:
     if not (out_dir / "manifest.json").is_file():
         m["started"] = now()
         (out_dir / "manifest.json").write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
+    mcp_backends: dict[str, Any] = {}
     for s in setups:
         job = f"{out_dir.name}|{s}|warm-up|{uuid.uuid4().hex[:8]}"
         if not ledger.hold(job, price[s]):
             print(f"budget: the warm-up would pass budget_usd ({ledger.line()})")
             return 2
         try:
-            vendors.get_backend(s).search(hook.PROBE_QUERY, max_results=1)
+            backend = vendors.get_backend(s)
+            backend.search(hook.PROBE_QUERY, max_results=1)
+            if hasattr(backend, "call_tool"):
+                mcp_backends[s] = backend
             cost = price[s]
         except Exception as exc:  # noqa: BLE001 - a failed warm-up only leaves the first call to open the connection
             print(f"warm-up {s}: {type(exc).__name__}: {exc}"[:300])
@@ -260,10 +279,15 @@ def replay(a: argparse.Namespace) -> int:
             print(f"budget: the next call would pass budget_usd ({ledger.line()}); run again with --resume")
             summarize_calls(out_dir, setups)
             return 2
-        # a new backend per call, as each answer gets its own (a Parallel tool lane keeps one session per question);
-        # the connection to the host stays open across them
+        # Reuse initialized MCP backends across replayed calls so specs/sessions stay warm without repeating
+        # initialize/tools/list handshakes; other backends get a fresh instance per call over the pooled HTTP session.
+        backend = mcp_backends.get(s)
+        if backend is None:
+            backend = vendors.get_backend(s)
+            if hasattr(backend, "call_tool"):
+                mcp_backends[s] = backend
         row = {"step": step, "setup": s, "query_index": qi, "query": own[s][qi], "sent_at": now(),
-               **timed_call(vendors.get_backend(s), own[s][qi])}
+               **timed_call(backend, own[s][qi])}
         billed = (row["sent"] and row["status"] == "ok" and not row["unbilled"]
                   and (row["n_hits"] or hook.price(s).get("bills_empty")))
         row["cost_usd"] = price[s] if billed else 0.0

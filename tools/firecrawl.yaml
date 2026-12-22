@@ -12,6 +12,24 @@ setups:
       fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page) at the same Standard rate
       fetch_date: 2026-12-18
       answer_usd: {expected: 0.0496, max: 0.075, source: "17 Nov val run, 322 answers per mode, search_only 4.72 billed searches, search_and_fetch 3.96 searches + 2.51 fetches", date: 2026-11-23}
+  firecrawl_mcp:
+    mode: [search_only, search_and_fetch]
+    note: "Firecrawl Scout via hosted MCP (https://mcp.firecrawl.dev/v2/mcp): exposes firecrawl_search (without scrapeOptions, limit defaulted/clamped to results_per_search), firecrawl_developer_search (Developer Index, k defaulted/clamped to results_per_search), plus firecrawl_scrape in search_and_fetch mode only. MCP server initialize instructions default off (FIRECRAWL_MCP_INSTRUCTIONS=0; opt in with 1) while clipped tool-description tails stay preserved. Every call is billed from exact reported credits (or documented list-credit fallbacks) at the Standard annual rate ($0.00083/credit)."
+    mcp_tools:
+      - firecrawl_search
+      - firecrawl_developer_search
+      - firecrawl_scrape
+    pricing:
+      usd_per_credit: 0.00083
+      list_usd: 0.00166
+      basis: list
+      bills_empty: false
+      source: https://www.firecrawl.dev/pricing (Standard, billed annually, $83/mo for 100,000 credits, $0.00083/credit), https://docs.firecrawl.dev/billing (Search 2 credits / 10 results; Scrape 1 credit / page), and https://docs.firecrawl.dev/features/developer (Developer Index, 2 credits / 10 results)
+      date: 2026-12-22
+      fetch_usd: 0.00083
+      fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page) at the same Standard rate
+      fetch_date: 2026-12-22
+      answer_usd: {expected: 0.0104, max: 0.05, source: "estimate at $0.00083/credit: up to 5 searches/developer-searches (2 credits each = $0.0083) plus up to 5 scrapes (1 credit each = $0.00415) in search_and_fetch", date: 2026-12-22}
   firecrawl_domains:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only

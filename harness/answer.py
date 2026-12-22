@@ -84,9 +84,10 @@ def _run(text: str, setup: str | None, search: bool, fetch: bool, system: str, c
     )
 
 
-def probe(setup: str) -> dict:
+def probe(setup: str, *, live_mcp: bool = False) -> dict:
     """The request this arm sends for a fixed query (and a fixed fetch), recorded offline, plus its tool schema, a
-    digest of the answer-path code and the versions of the packages that code imports."""
+    digest of the answer-path code and the versions of the packages that code imports. Pass `live_mcp=True` on an
+    MCP setup to also connect live and record SHA-256 hashes of remote `tools/list` schemas and `instructions`."""
     files = sorted(_imported(HERE / "answer.py"))
     answer_path = {"code": _code_digest(files), "packages": _packages(files)}
     if ARMS[setup][1] == "no_search":
@@ -116,7 +117,16 @@ def probe(setup: str) -> dict:
                 pass
             except Exception as exc:  # noqa: BLE001
                 sent.append({"raises": f"{type(exc).__name__}: {exc}"})
-    return {"tool": agent._search_tool(backend), "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
+    mcp_meta: dict = {}
+    if hasattr(backend, "mcp_tools"):
+        fp = {"mcp_instructions_sha256": None, "mcp_tools_sha256": None}
+        if live_mcp:
+            load_environment()
+            live_backend = vendors.get_backend(ARMS[setup][0])
+            live_backend.mcp_tools(_mode(setup)[1])
+            fp = live_backend.mcp_fingerprint()
+        mcp_meta = {"mcp_url": backend.url, "mcp_tools": list(backend.tools), **fp}
+    return {"tool": agent._search_tool(backend), **mcp_meta, "sent": json.loads(json.dumps(sent, default=str)), **answer_path}
 
 
 def warm_up(arm: str) -> str | None:
@@ -252,11 +262,7 @@ def _canned(question: dict, setup: str) -> dict:
 
 
 def price(setup: str) -> dict:
-    for path in (HERE.parent / "tools").glob("*.yaml"):
-        setups = yaml.safe_load(path.read_text()).get("setups") or {}
-        if setup in setups:
-            return setups[setup].get("pricing") or {}
-    return {}
+    return vendors.setup_entry(setup).get("pricing") or {}
 
 
 def load_environment() -> None:
@@ -291,28 +297,44 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
         make_llm_client(timeout=180, max_retries=1),
     )
     sent = [call for call in run.searches if call.request_attempted]
+    data_sent = [call for call in sent if call.n_queries > 0] or sent
     pricing = price(ARMS[setup][0])
-    billed = sum(1 for call in sent
-                 if not call.error and not call.unbilled and (call.n_hits or pricing.get("bills_empty")))
-    fetched = sum(1 for call in run.fetches if call.request_attempted and not call.error)
+    search_cost = sum(
+        call.cost_usd if call.cost_usd is not None else float(pricing.get("list_usd") or 0)
+        for call in sent
+        if not call.error and not call.unbilled and (call.n_hits or pricing.get("bills_empty") or (call.cost_usd or 0) > 0)
+    )
+    fetch_cost = sum(
+        call.cost_usd if call.cost_usd is not None else float(pricing.get("fetch_usd") or 0)
+        for call in run.fetches
+        if call.request_attempted and not call.error
+    )
     per_mtok = CONFIG["usd_per_mtok"]
-    vendor_cost = billed * float(pricing.get("list_usd") or 0) + fetched * float(pricing.get("fetch_usd") or 0)
+    vendor_cost = search_cost + fetch_cost
     cached = run.llm_cached_prompt_tokens
     write_30m, write_12h = run.llm_cache_write_30m_tokens, run.llm_cache_write_12h_tokens
     plain = run.llm_prompt_tokens - cached - write_30m - write_12h
     llm_cost = (plain * per_mtok["input"] + cached * per_mtok["cached_input"]
                 + write_30m * per_mtok["cache_write_30m"] + write_12h * per_mtok["cache_write_12h"]
                 + run.llm_completion_tokens * per_mtok["output"]) / 1e6
+    missing_credits = any(
+        notice.get("type") == "missing_credits"
+        for call in run.searches
+        for notice in (call.notices or [])
+    )
     cost_facts = {
         "llm_cost_usd": round(llm_cost, 6),
         "vendor_cost_usd": round(vendor_cost, 6),
         "llm_ms": run.llm_ms,
-        "search_ms": sum(call.latency_ms for call in run.searches),
+        "search_ms": sum(call.latency_ms for call in run.searches) + run.mcp_connect_ms,
         "fetch_ms": sum(call.latency_ms for call in run.fetches),
         "input_tokens": run.llm_prompt_tokens,
         "cached_input_tokens": cached,
         "cache_write_tokens": write_30m + write_12h,
         "output_tokens": run.llm_completion_tokens,
+        **({"mcp_connect_ms": run.mcp_connect_ms} if run.mcp_connect_ms or run.mcp_fingerprint else {}),
+        **({k: v for k, v in run.mcp_fingerprint.items() if v is not None} if run.mcp_fingerprint else {}),
+        **({"vendor_cost_incomplete": True} if missing_credits else {}),
     }
     # run.error is set by a model failure or cut-off reply, or by a search failure the harness leaves unscored (search.py
     # UNSCORED_FAILURES: ours, or an outage at the vendor); the runner asks such an answer again. The agent stops at the
@@ -323,12 +345,12 @@ def answer(question: dict, setup: str, *, dry: bool) -> dict:
     error = run.error
     if run.error:
         status = "infra_error"
-    elif sent and all(call.failure_class == "request_rejected" for call in sent):
+    elif data_sent and all(call.failure_class == "request_rejected" for call in data_sent):
         # A rejected request may be ours; exhausting retries does not make it a vendor outage.
-        status, error = "infra_error", sent[-1].error
-    elif sent and all(call.error for call in sent):
+        status, error = "infra_error", data_sent[-1].error
+    elif data_sent and all(call.error for call in data_sent):
         status = "vendor_error"
-    elif sent and all(not call.error and call.n_hits == 0 for call in sent):
+    elif data_sent and all(not call.error and call.n_hits == 0 for call in data_sent):
         status = "vendor_empty"
     else:
         status = "ok"
