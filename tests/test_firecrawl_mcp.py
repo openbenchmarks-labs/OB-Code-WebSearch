@@ -167,9 +167,11 @@ class TestFirecrawlMcp(unittest.TestCase):
                 "firecrawl_search",
                 "firecrawl_developer_search",
                 "firecrawl_scrape",
-                "alexandria_library_search",
-                "alexandria_library_read",
             ],
+        )
+        self.assertEqual(
+            FirecrawlMcp(api_key="k").tools,
+            ("firecrawl_search", "firecrawl_developer_search", "firecrawl_scrape"),
         )
         self.assertEqual(mcp_cfg["pricing"]["usd_per_credit"], 0.00083)
         self.assertEqual(mcp_cfg["pricing"]["list_usd"], 0.00166)
@@ -217,17 +219,27 @@ class TestFirecrawlMcp(unittest.TestCase):
         self.assertEqual([s["name"] for s in fetch_specs], ["firecrawl_search", "firecrawl_scrape"])
         self.assertNotIn("scrapeOptions", fetch_specs[0]["parameters"]["properties"])
 
-        instructions_so = mcp.system_instructions(allow_fetch=False)
-        self.assertIn("Base server instructions.", instructions_so)
-        self.assertIn("firecrawl_search (continued):", instructions_so)
-        self.assertIn(tail_marker, instructions_so)
-        self.assertNotIn("FETCH_TAIL", instructions_so)
+        # Default (FIRECRAWL_MCP_INSTRUCTIONS unset / "0"): omit server initialize instructions,
+        # while STILL preserving clipped tool-description overflow tails (and excluding scrape tail in search_only).
+        env_without = {k: v for k, v in os.environ.items() if k != "FIRECRAWL_MCP_INSTRUCTIONS"}
+        with mock.patch.dict(os.environ, env_without, clear=True):
+            instructions_so = mcp.system_instructions(allow_fetch=False)
+            self.assertNotIn("Base server instructions.", instructions_so)
+            self.assertIn("firecrawl_search (continued):", instructions_so)
+            self.assertIn(tail_marker, instructions_so)
+            self.assertNotIn("FETCH_TAIL", instructions_so)
 
-        instructions_sf = mcp.system_instructions(allow_fetch=True)
-        self.assertIn("FETCH_TAIL", instructions_sf)
+            instructions_sf = mcp.system_instructions(allow_fetch=True)
+            self.assertNotIn("Base server instructions.", instructions_sf)
+            self.assertIn("FETCH_TAIL", instructions_sf)
 
-        with mock.patch.dict(os.environ, {"FIRECRAWL_MCP_INSTRUCTIONS": "0"}):
-            self.assertEqual(mcp.system_instructions(allow_fetch=True), "")
+        # Explicit opt-in (FIRECRAWL_MCP_INSTRUCTIONS=1): include server initialize instructions + overflow tails.
+        with mock.patch.dict(os.environ, {"FIRECRAWL_MCP_INSTRUCTIONS": "1"}):
+            opted_in = mcp.system_instructions(allow_fetch=False)
+            self.assertIn("Base server instructions.", opted_in)
+            self.assertIn("firecrawl_search (continued):", opted_in)
+            self.assertIn(tail_marker, opted_in)
+            self.assertNotIn("FETCH_TAIL", opted_in)
 
         # Defense-in-depth: call() strips scrapeOptions before sending JSON-RPC.
         sent_bodies: list[dict] = []
@@ -493,6 +505,45 @@ class TestFirecrawlMcp(unittest.TestCase):
             client = FirecrawlMcp(api_key="fc-bad-key")
             with self.assertRaises(McpAuthError):
                 client.connect()
+
+        # Authenticated tool list with firecrawl_developer_search and NO alexandria_* tools succeeds cleanly
+        # when alexandria_* is not in self.tools (default lean 3-tool surface).
+        def fake_lean_auth_post(self_client, body):
+            method = body.get("method", "")
+            self_client._last_post_ms = 5
+            if method == "initialize":
+                return 200, [{"id": body["id"], "result": {"instructions": "auth"}}]
+            if method == "notifications/initialized":
+                return 202, [{}]
+            if method == "tools/list":
+                return 200, [{"id": body["id"], "result": {"tools": [
+                    {"name": "firecrawl_search", "description": "s"},
+                    {"name": "firecrawl_developer_search", "description": "dev"},
+                    {"name": "firecrawl_scrape", "description": "scrape"},
+                ]}}]
+            raise AssertionError(method)
+
+        with mock.patch.object(FirecrawlMcp, "_post", fake_lean_auth_post):
+            ok_client = FirecrawlMcp(api_key="fc-good-key")
+            ok_client.connect()
+            self.assertEqual([t["name"] for t in ok_client.tool_specs(allow_fetch=False)], [
+                "firecrawl_search",
+                "firecrawl_developer_search",
+            ])
+            self.assertEqual([t["name"] for t in ok_client.tool_specs(allow_fetch=True)], [
+                "firecrawl_search",
+                "firecrawl_developer_search",
+                "firecrawl_scrape",
+            ])
+
+        # Requesting alexandria_* explicitly when server omits it still raises McpAuthError.
+        with mock.patch.object(FirecrawlMcp, "_post", fake_lean_auth_post):
+            alex_client = FirecrawlMcp(
+                api_key="fc-good-key-no-alex",
+                tools=("firecrawl_search", "alexandria_library_search"),
+            )
+            with self.assertRaises(McpAuthError):
+                alex_client.connect()
 
         # Verify run_agent records McpAuthError as auth_configuration + HTTP 401
         backend = search.FirecrawlMcpBackend()

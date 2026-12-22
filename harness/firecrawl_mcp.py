@@ -22,14 +22,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_URL = "https://mcp.firecrawl.dev/v2/mcp"
-# Coding/API-docs tool set: web search, Developer Index search (repos, issues, PRs, curated API docs),
-# page scrape (search_and_fetch mode only), and Alexandria library discovery and execution.
+# Lean coding/API-docs tool set: web search, Developer Index search (repos, issues, PRs, curated API docs),
+# and page scrape (exposed in search_and_fetch mode only).
 DEFAULT_TOOLS = (
     "firecrawl_search",
     "firecrawl_developer_search",
     "firecrawl_scrape",
-    "alexandria_library_search",
-    "alexandria_library_read",
 )
 # Catalogue browsing returns contracts, not data, and is free; it is not charged against the search budget.
 FREE_TOOLS = ("alexandria_library_search",)
@@ -268,11 +266,16 @@ class FirecrawlMcp:
         missing = [name for name in self.tools if name not in listed]
         if missing:
             # Hosted MCP falls back to the 3-tool keyless profile on HTTP 200 when an API key is invalid or lacks
-            # Alexandria/authenticated team access; classify as auth_configuration rather than response_processing.
-            if any(name in AUTH_REQUIRED_TOOLS for name in missing) or set(listed).issubset(KEYLESS_TOOLS):
+            # authenticated access. Only check authenticated-only tools actually requested in self.tools
+            # (e.g. firecrawl_developer_search or any requested alexandria_* tool); do not require alexandria_*.
+            missing_auth = [
+                name for name in missing
+                if name in AUTH_REQUIRED_TOOLS or name.startswith("alexandria_")
+            ]
+            if missing_auth or set(listed).issubset(KEYLESS_TOOLS):
                 raise McpAuthError(
-                    f"MCP server did not list authenticated tools {missing} (HTTP {status}; "
-                    f"verify FIRECRAWL_API_KEY and team Alexandria access); listed: {sorted(listed)}"
+                    f"MCP server did not list requested authenticated tools {missing_auth or missing} "
+                    f"(HTTP {status}; verify FIRECRAWL_API_KEY); listed: {sorted(listed)}"
                 )
             raise RuntimeError(f"MCP server does not list {missing}; listed: {sorted(listed)}")
         self._specs = [listed[name] for name in self.tools]
@@ -313,13 +316,13 @@ class FirecrawlMcp:
         return out
 
     def system_instructions(self, *, allow_fetch: bool = True) -> str:
-        """The server's instructions for the model, added after the harness's own system prompt, as an MCP client
-        would, plus any server tool-description text clipped by OpenAI's 1,024-char tool-description limit.
-        FIRECRAWL_MCP_INSTRUCTIONS=0 leaves them out (an ablation knob, not a setup)."""
+        """Any server tool-description text clipped by OpenAI's 1,024-char tool-description limit, plus the
+        server's own `initialize` instructions when opted in via `FIRECRAWL_MCP_INSTRUCTIONS=1` (defaults to
+        `"0"` so generic catalogue instructions do not steer coding-docs turns)."""
         self.connect()
-        if os.environ.get("FIRECRAWL_MCP_INSTRUCTIONS") == "0":
-            return ""
-        parts = [self.instructions] if self.instructions else []
+        parts: list[str] = []
+        if os.environ.get("FIRECRAWL_MCP_INSTRUCTIONS", "0") == "1" and self.instructions:
+            parts.append(self.instructions)
         overflow: list[str] = []
         for spec in self._specs:
             if spec["name"] in FETCH_TOOLS and not allow_fetch:

@@ -21,7 +21,7 @@ The version 2 private run uses the 8 setups in [`STATUS.md`](STATUS.md): `firecr
 
 [`tools/`](tools/README.md) configures 13 search tools, the six above plus `brave`, `exa`, `linkup`, `perplexity`, `serp`, `tako` and `tavily`, which version 2 does not run.
 
-`firecrawl_mcp` ([`tools/firecrawl.yaml`](tools/firecrawl.yaml)) adds Firecrawl's hosted Scout + Alexandria MCP setup alongside `firecrawl`: the agent receives `firecrawl_search` (with `scrapeOptions` removed), `firecrawl_developer_search`, `alexandria_library_search` (free catalogue browsing, capped at `max_searches`), `alexandria_library_read`, and (in `search_and_fetch` mode only) `firecrawl_scrape`, with exact credit billing at Firecrawl's Standard annual rate (`$0.00083/credit`).
+`firecrawl_mcp` ([`tools/firecrawl.yaml`](tools/firecrawl.yaml)) adds Firecrawl's hosted Scout MCP setup alongside `firecrawl`: the agent receives `firecrawl_search` (with `scrapeOptions` removed and `limit` clamped to `results_per_search`), `firecrawl_developer_search` (`k` clamped to `results_per_search`), and (in `search_and_fetch` mode only) `firecrawl_scrape`, with exact credit billing at Firecrawl's Standard annual rate (`$0.00083/credit`).
 
 ## Dataset
 
