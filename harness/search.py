@@ -1435,6 +1435,10 @@ def parse_firecrawl_scrape(
     if not isinstance(data, dict):
         data = payload if isinstance(payload, dict) else {}
     meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    # Firecrawl answers HTTP 200 for a page that failed; the page's own status is `metadata.statusCode`.
+    status = meta.get("statusCode")
+    if status is not None and not 200 <= int(status) < 300:
+        raise RuntimeError(f"{url}: page returned HTTP {status}")
     content = str(data.get("markdown") or data.get("content") or "")
     if not content:
         raise RuntimeError(f"{url}: scrape returned no markdown")
