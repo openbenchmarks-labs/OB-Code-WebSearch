@@ -170,13 +170,15 @@ def holm_tiers(shares: dict[str, list[float]], order: list[str], draws: int, see
         leader, others = left[0], left[1:]
         out[leader] = {"tier": tier, "leader": leader, "p_vs_leader": None}
         tests = sorted((paired_p(shares[leader], shares[s], draws, rng), s) for s in others)
-        tied, stop = set(), False
+        tied, stop, prev_holm_p = set(), False, 0.0
         for i, (p, s) in enumerate(tests):
-            if stop or p * (len(tests) - i) >= ALPHA:
+            holm_p = min(1.0, max(prev_holm_p, p * (len(tests) - i)))
+            prev_holm_p = holm_p
+            if stop or holm_p >= ALPHA:
                 stop = True
                 tied.add(s)
             out[s] = {"tier": tier if s in tied else None, "leader": leader, "p_vs_leader": round(p, 4),
-                      "holm_p": round(min(1.0, p * (len(tests) - i)), 4)}
+                      "holm_p": round(holm_p, 4)}
         left = [s for s in others if s not in tied]
     return out
 
