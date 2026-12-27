@@ -1,0 +1,10 @@
+tool: serpbit
+setups:
+  serpbit:
+    excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
+    mode: search_only
+    pricing:
+      list_usd: 0.0003
+      basis: list
+      bills_empty: false
+      answer_usd: {expected: 0.0015, max: 0.0096, source: "no saved run, list_usd x 5 searches; $1 for 10,000 credits, 3 credits a search (serpbit.com/pricing, read 27 Dec 2026)", date: 2026-12-27}

@@ -1,6 +1,6 @@
 """Web-search backends: the HTTP call and hit shape for Parallel, Firecrawl, Exa, Linkup, Tavily, Brave (LLM Context),
-SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble and Keenable. `tools/*.yaml` names the setups and the
-modes each runs in."""
+SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble, Keenable and Serpbit. `tools/*.yaml` names the setups
+and the modes each runs in."""
 
 from __future__ import annotations
 
@@ -78,6 +78,7 @@ TINYFISH_FETCH_TIMEOUT_S = 150
 TAKO_SEARCH_URL = "https://tako.com/api/v3/search"
 PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search"
 KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+SERPBIT_SEARCH_URL = "https://api.serpbit.com/v1/search"
 # Failures that stop the attempt without a score, so the answer is asked again (up to the scoring block's `attempts`):
 # ours (a local error, our network, our key or account, a redirect, a 429 from our key's rate limit or our concurrency)
 # and an outage at the vendor (VENDOR_FAULTS).
@@ -1343,6 +1344,51 @@ class KeenableProSnippet4000(KeenableSearch):
     snippet_max_length = 4000
 
 
+class SerpbitSearch(IntentTool):
+    """Serpbit Google search, keyed `GET /v1/search`, search-only.
+
+    `q` is the agent's query, with Google's operators; `gl` and `hl` are left to their defaults, `us` and `en`. One call
+    is one Google results page, about ten organic results, billed as one search; the page is sliced to max_results. The
+    model writes `query` in the wording of the `q` field of Serpbit's MCP `google_search` tool (serpbit.com/docs, MCP);
+    its other fields (country, language, device, pages, time range, AI Overview, page content) are settings the board
+    fixes, so they are left out. A result whose address Google still hides behind its redirect keeps that
+    `www.google.com/goto` link, which redirects to the page when opened (serpbit.com/docs, POST /v1/resolve).
+    """
+
+    name = "serpbit"
+    # Google applies `site:` itself, and the request has no domain filter: `site:` stays in the query as written.
+    site_lift: SiteLift = False
+    query_description = "The search query."
+    last_meta: dict[str, Any] | None = None
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+        key = os.environ.get("SERPBIT_API_KEY")
+        if not key:
+            raise RuntimeError(f"SERPBIT_API_KEY is required for {self.name}")
+        sent, _ = site_request(self, query)
+        try:
+            payload, _ = vendor_call(
+                self,
+                "GET",
+                SERPBIT_SEARCH_URL,
+                headers={"X-API-Key": key, "Accept": "application/json"},
+                params={"q": sent},
+                timeout=SEARCH_TIMEOUT_S,
+            )
+        except requests.HTTPError as exc:
+            # "422 no_results: Google showed its results page with no results for the query", not billed
+            # (serpbit.com/docs, Errors): an empty result, not a rejected request.
+            meta = dict(getattr(exc, "vendor_meta", None) or {})
+            if meta.get("http_status") != 422 or "no_results" not in str(meta.get("error_body") or ""):
+                raise
+            payload = {"organic": []}
+        return parse_serpbit_hits(payload, max_results=max_results)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        del url, objective
+        raise RuntimeError(f"{self.name} is Serpbit search-only; web_fetch is not wired")
+
+
 def parse_parallel_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
     hits: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1835,6 +1881,24 @@ def parse_perplexity_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULT
     return hits
 
 
+def parse_serpbit_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+    """organic[].url / title / snippet in rank order."""
+    rows = (payload or {}).get("organic") if isinstance(payload, dict) else None
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        url = str(item["url"])
+        if url in seen:
+            continue
+        seen.add(url)
+        hits.append({"url": url, "title": str(item.get("title") or ""), "snippet": str(item.get("snippet") or "")})
+        if len(hits) >= max_results:
+            break
+    return hits
+
+
 def parse_keenable_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
     """results[].url / title / snippet; `description` is "Always an empty string"
     (keenable-api-reference-search.md:251-253)."""
@@ -2123,6 +2187,7 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "keenable_pro": KeenableSearch,
     "keenable_realtime": KeenableRealtime,
     "keenable_pro_snippet4000": KeenableProSnippet4000,
+    "serpbit": SerpbitSearch,
 }
 
 
