@@ -28,6 +28,10 @@ Z95 = 1.959963984540054
 ALPHA = 0.05
 
 
+class AccuracyUnavailable(ValueError):
+    """The available results cannot support the weighted accuracy board."""
+
+
 def wilson(passed: int, n: int) -> list[float]:
     if n == 0:
         return [0.0, 1.0]
@@ -83,7 +87,9 @@ class Scoring:
             compared = board is not None and setup in board["compared"]
             on = board["common"] if compared else [q for q in ranked_q if by_q.get(q)]
             if compared and not on:
-                raise ValueError(f"the {board_of[setup]} board has no ranked question every compared setup finished")
+                raise AccuracyUnavailable(
+                    f"the {board_of[setup]} board has no ranked question every compared setup finished"
+                )
             items = {q: sum(by_q[q]) / len(by_q[q]) for q in on}
             apart_runs = [v for q in apart_q for v in by_q.get(q, [])]
             out[setup] = {
@@ -124,7 +130,7 @@ class Scoring:
         qs = sorted(items)
         by_group = {g: [items[q] for q in qs if groups[q] == g] for g in names}
         if missing := [g for g in names if not by_group[g]]:
-            raise ValueError(f"group {missing} has no scored question, so the weighted score is undefined")
+            raise AccuracyUnavailable(f"group {missing} has no scored question, so the weighted score is undefined")
         values = [items[q] for q in qs]
         rng = random.Random(self.bootstrap["seed"])
         weighted, plain, per_group = [], [], {g: [] for g in names}
