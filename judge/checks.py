@@ -339,7 +339,7 @@ def _same(got: list[str], want: list[str]) -> bool:
     held = ('{}', '{v}')
     return len(got) == len(want) and all(a == b or b == '{}'
                                          or (b == '{v}' and (a in held or VERSION.fullmatch(a)))
-                                         or (VERSION.fullmatch(b) and a in held)
+                                         or (VERSION.fullmatch(b) and a == '{v}')
                                          or (b not in held and '{' in b and re.fullmatch(_part(b), a))
                                          for a, b in zip(got, want))
 
