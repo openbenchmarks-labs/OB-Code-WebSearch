@@ -8,8 +8,10 @@ runs together and redraws within each group; a set run once gives the unweighted
 Each board (a mode) is compared on its own; a baseline is scored but never ranked. A ranked question is unfinished for
 a setup when none of its runs has a graded answer. A board's setups are compared on the ranked questions every compared
 setup finished; a setup with more than `unfinished_max` unfinished questions is left out of that set, scored on its own
-finished questions and not ranked. No setup is called better than another when their ranges overlap: tied setups share
-a rank, and a board names a first only when one setup's range lies above every other's.
+finished questions and not ranked. Setups are ordered by their plain mean (the pass rate over questions) and tiered by a
+paired bootstrap over the common questions on each question's share, with Holm correction down the leader ladder
+(`holm_tiers`): a setup shares its tier leader's tier unless the leader beats it, Holm-adjusted,
+at p < 0.05. Rank is the tier; a board names a first only when tier 1 has one setup.
 
 A set the block does not name (the public set) gets the plain board obkit published: a question passes when most of
 its runs pass, a pass rate over questions with a Wilson interval, and tiers by an exact sign test against each tier's
@@ -96,13 +98,14 @@ class Scoring:
             }
         order, summary = [], {}
         for name, b in boards.items():
-            ranked = sorted(b["compared"], key=lambda s: (-out[s]["score"], s))
+            ranked = sorted(b["compared"], key=lambda s: (-out[s]["mean"], s))
+            shares = {s: [sum(graded[s][q]) / len(graded[s][q]) for q in b["common"]] for s in ranked}
+            tiers = holm_tiers(shares, ranked, int(self.bootstrap["draws"]), int(self.bootstrap["seed"]))
             for setup in ranked:
-                lo, hi = out[setup]["interval"]
-                out[setup]["above"] = [o for o in ranked if out[o]["interval"][1] < lo]
-                out[setup]["rank"] = 1 + sum(out[o]["interval"][0] > hi for o in ranked)
-            clear = [s for s in ranked if len(out[s]["above"]) == len(ranked) - 1]
-            summary[name] = {"first": clear[0] if clear and len(ranked) > 1 else None,
+                out[setup] |= {"tier": tiers[setup]["tier"], "rank": tiers[setup]["tier"], "tier_test": tiers[setup]}
+                out[setup]["above"] = [o for o in ranked if tiers[o]["tier"] > tiers[setup]["tier"]]
+            top = [s for s in ranked if tiers[s]["tier"] == 1]
+            summary[name] = {"first": top[0] if len(top) == 1 and len(ranked) > 1 else None,
                              "common_questions": len(b["common"]), "setups": len(b["members"])}
             order += ranked + sorted(s for s in b["members"] if s not in b["compared"])
         for setup in graded:
@@ -144,6 +147,38 @@ class Scoring:
             "groups": {g: {"questions": len(v), "mean": round(fmean(v), 4),
                            "interval": _percentiles(per_group[g]) if multi else single(v)} for g, v in by_group.items()},
         }
+
+
+def paired_p(a: list[float], b: list[float], draws: int, rng: random.Random) -> float:
+    """Two-sided paired bootstrap p-value for the mean of a - b, resampling questions."""
+    d = [x - y for x, y in zip(a, b)]
+    n, le, ge = len(d), 0, 0
+    for _ in range(draws):
+        m = sum(d[rng.randrange(n)] for _ in range(n))
+        le += m <= 0
+        ge += m >= 0
+    return min(1.0, 2 * min(le, ge) / draws)
+
+
+def holm_tiers(shares: dict[str, list[float]], order: list[str], draws: int, seed: int) -> dict[str, dict]:
+    """Leader ladder with Holm step-down: the tier leader is tested against every setup left; sorted by p, the i-th
+    smallest needs p * (m - i) < ALPHA (i from 0) to leave the tier, and the first that fails keeps itself and every
+    larger p in the tier. Setups that left start the next tier under the best of them."""
+    rng, out, left, tier = random.Random(seed), {}, list(order), 0
+    while left:
+        tier += 1
+        leader, others = left[0], left[1:]
+        out[leader] = {"tier": tier, "leader": leader, "p_vs_leader": None}
+        tests = sorted((paired_p(shares[leader], shares[s], draws, rng), s) for s in others)
+        tied, stop = set(), False
+        for i, (p, s) in enumerate(tests):
+            if stop or p * (len(tests) - i) >= ALPHA:
+                stop = True
+                tied.add(s)
+            out[s] = {"tier": tier if s in tied else None, "leader": leader, "p_vs_leader": round(p, 4),
+                      "holm_p": round(min(1.0, p * (len(tests) - i)), 4)}
+        left = [s for s in others if s not in tied]
+    return out
 
 
 def sign_test(a: dict[str, bool], b: dict[str, bool]) -> dict:

@@ -18,8 +18,14 @@ from pathlib import Path
 from .checks import grade as grade_call
 
 
+# Vendors whose docs put a path segment in the base URL, so their pages and guides write paths without it
+# (UKG: base https://{hostname}/api, paths /v1/...).
+BASE_SEGMENT = {"ukg": "api"}
+
+
 def grade(question: dict, answer: str) -> bool:
-    return grade_call(question["retrieval_key"]["accepted"], answer)
+    base = BASE_SEGMENT.get(str(question.get("vendor") or "").split("-")[0].lower())
+    return grade_call(question["retrieval_key"]["accepted"], answer, base)
 
 
 SAP_TOPIC = re.compile(r"https://help\.sap\.com/docs/([^/]+)/([^/]+)/([^/?#]+)")

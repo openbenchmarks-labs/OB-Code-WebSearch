@@ -453,8 +453,8 @@ def show(board: dict) -> None:
         return "-" if v is None else f"{100 * v:.1f}"
 
     for e in board["setups"]:
-        lo, hi = e["interval"] or (None, None)
-        print(f"{e['setup']:34s} {e['board'] or 'baseline':18s} rank {e['rank'] or '-':>2} score {pct(e['score']):>5} "
+        lo, hi = e.get("mean_interval") or e["interval"] or (None, None)
+        print(f"{e['setup']:34s} {e['board'] or 'baseline':18s} tier {e['rank'] or '-':>2} pass rate {pct(e.get('mean', e['score'])):>5} "
               f"[{pct(lo)}, {pct(hi)}] not measured {e['not_measured']:.1%}")
     for line in board["refused"]:
         print(f"not publishable: {line}")

@@ -4,7 +4,7 @@ win: The search API with which the agent scores highest on the ranked held-out q
 sets:
   public: {path: data/questions.jsonl}
   validation: {sha256: 3fc1410d4c8d6b84f9aa85c666336dcb26b79a6fcbdb7032dffac2ab03fea3be}
-  private: {sha256: 8e199c817570682c5a6cce739f2ff5fcb01438d52d05e10487b7564194d8b574}
+  private: {sha256: cb63cda343e4daffa22c72af5ca8c0f57b2c928b74da28f68965658c28406eb8}
 question_id: task_id
 ranked_set: private
 modes: [search_only, search_and_fetch]

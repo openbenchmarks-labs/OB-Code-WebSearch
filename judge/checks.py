@@ -348,16 +348,20 @@ def _part(segment: str) -> str:
     return '[^/,()]+'.join(re.escape(p) for p in re.split(r'\{[^}]*\}', segment))
 
 
-def _rest_route(call: dict, right: dict) -> bool:
-    """Same method and path; a right answer with `match: prefix` names a service root, and any path under it matches."""
+def _rest_route(call: dict, right: dict, base: str | None = None) -> bool:
+    """Same method and path; a right answer with `match: prefix` names a service root, and any path under it matches.
+    `base` is a segment the vendor's docs put in the base URL rather than the path (UKG: https://{hostname}/api, then
+    /v1/...): an answer that leaves it out is read with it in front."""
     got, want = _segments(call.get('path') or ''), _segments(right['address'])
+    if base and want[:1] == [base] and got[:1] != [base]:
+        got = [base] + got
     if right.get('match') == 'prefix':
         got = got[:len(want)]
     return (call.get('method') or '').upper() == right['method'].upper() and _same(got, want)
 
 
-def _rest_matches(call: dict, right: dict) -> bool:
-    if not _rest_route(call, right):
+def _rest_matches(call: dict, right: dict, base: str | None = None) -> bool:
+    if not _rest_route(call, right, base):
         return False
     need = _expands(unquote(right['address'].partition('?')[2]))
     if right.get('require_query'):
@@ -427,7 +431,7 @@ def _gives_all(call: dict, right: dict) -> bool:
     return all(any(_gives(e, field) for e in entries) for field in right.get('fields') or [])
 
 
-def grade(accepted: list[dict], answer: str | dict | None) -> bool:
+def grade(accepted: list[dict], answer: str | dict | None, base: str | None = None) -> bool:
     """Whether the answer's call is one of the right answers, including the fields that right answer lists."""
     try:
         call = json.loads(answer) if isinstance(answer, str) else (answer or {})
@@ -444,6 +448,6 @@ def grade(accepted: list[dict], answer: str | dict | None) -> bool:
                     and service and service == _service(right['address'])
                     and _op(call.get('operation')) == _op(right['soap']) and _gives_all(call, right)):
                 return True
-        elif _rest_matches(call, right):
+        elif _rest_matches(call, right, base):
             return True
     return False

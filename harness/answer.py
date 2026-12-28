@@ -16,6 +16,7 @@ from unittest import mock
 
 import yaml
 from judge import checks as facts
+from judge.grade import grade as grade_question
 
 from . import agent
 from . import search as vendors
@@ -377,7 +378,7 @@ def selftest(path: Path) -> int:
     by_id = {row["task_id"]: row for row in rows}
     cases = [json.loads(line) for line in (HERE.parent / "judge" / "cases.jsonl").read_text().split("\n") if line.strip()]
     cases = [c for c in cases if c["question"] in by_id]
-    wrong = [c for c in cases if facts.grade(by_id[c["question"]]["retrieval_key"]["accepted"], c["answer"]) != c["expected"]]
+    wrong = [c for c in cases if grade_question(by_id[c["question"]], c["answer"]) != c["expected"]]
     for case in wrong:
         print(f"FAIL judge case {case['question']}: expected {case['expected']}: {case['answer']}")
     backends = sorted({backend for backend, _ in ARMS.values() if backend != "no_search"})
