@@ -73,7 +73,7 @@ def read_rows(path: Path) -> list[dict]:
     """Rows of an append-only file; a last line with no newline was cut off by a crash and is left out."""
     if not path.is_file():
         return []
-    lines = path.read_text().split("\n")
+    lines = path.read_bytes().split(b"\n")
     return [json.loads(line) for line in lines[:-1] if line.strip()]
 
 
