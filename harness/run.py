@@ -118,7 +118,7 @@ def resolve_arms(names: str) -> list[str]:
         wanted = names.split(",")
         if bad := [n for n in wanted if not any(a == n or a.startswith(f"{n}+") for a in hook.ARMS)]:
             raise SystemExit(f"no setup named {', '.join(bad)} in tools/")
-        if off := [n for n in wanted if n in excluded]:
+        if off := [n for n in wanted if n.split("+", 1)[0] in excluded]:
             raise SystemExit(f"{', '.join(off)} is excluded in tools/: {', '.join(off)} does not run in this version")
         arms = [a for a in arms if a in wanted or a.split("+")[0] in wanted]
     return arms + list(BENCH["baselines"])
