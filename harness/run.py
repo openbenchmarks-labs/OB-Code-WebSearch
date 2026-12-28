@@ -47,7 +47,7 @@ from pathlib import Path
 
 import yaml
 
-from judge.board import Scoring, plain_board
+from judge.board import AccuracyUnavailable, Scoring, plain_board
 from judge.grade import grade
 
 from . import answer as hook
@@ -435,11 +435,21 @@ class Run:
                  "answers_sha": hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "",
                  "publishable": not refused and not self.dry, "refused": refused}
         if self.scoring:
-            sb = self.scoring.board(self.meta["set"], self.rows, graded, board_of, baselines)
-            board |= {"scoring": {**self.scoring.block, "item": "share",
-                                  **{k: sb[k] for k in ("interval", "boards", "ranked_questions", "apart_questions",
-                                                        "questions")}},
-                      "first": {name: b["first"] for name, b in sb["boards"].items()}}
+            try:
+                sb = self.scoring.board(self.meta["set"], self.rows, graded, board_of, baselines)
+            except AccuracyUnavailable as exc:
+                if not self.meta.get("latency"):
+                    raise
+                refused.append(f"accuracy unavailable: {exc}")
+                board["first"] = {}
+                sb = {"order": list(entries),
+                      "setups": {arm: {"board": board_of[arm], "ranked": False, "rank": None,
+                                       "score": None, "interval": None, "above": []} for arm in entries}}
+            else:
+                board |= {"scoring": {**self.scoring.block, "item": "share",
+                                      **{k: sb[k] for k in ("interval", "boards", "ranked_questions", "apart_questions",
+                                                            "questions")}},
+                          "first": {name: b["first"] for name, b in sb["boards"].items()}}
         else:
             sb = plain_board(graded, board_of, baselines)
             board |= {"interval": sb["interval"], "first": sb["first"]}
