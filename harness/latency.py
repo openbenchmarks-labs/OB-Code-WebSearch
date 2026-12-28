@@ -13,8 +13,9 @@ replay: the search API pass finance runs (main-bench scripts/finance/search/late
 first N search calls from earlier answers (`calls.search[].query`) with no model and no judge, one call in flight across
 the pass: round-robin over setups, rotating who goes first each round, a provider's sibling setups reaching a given query
 N/S rounds apart, one untimed warm-up search per setup, kept-open connections with connection setup left out. Each call
-is appended to calls.jsonl as it returns, so --resume continues; each call is held and settled in runs/spend.jsonl under
-budget_usd. A source newer than 48 h is refused (a vendor can answer a query it saw hours earlier from its cache)
+is appended to calls.jsonl as it returns, so --resume continues. Only one paid worker may hold a replay folder's lease.
+Each call is held and settled in runs/spend.jsonl under budget_usd. A source newer than 48 h is refused (a vendor
+can answer a query it saw hours earlier from its cache)
 unless --allow-recent-source.
 """
 
@@ -173,7 +174,9 @@ def timed_call(backend, query: str) -> dict:
 
 
 def summarize_calls(out_dir: Path, setups: list[str]) -> None:
-    rows = [json.loads(line) for line in (out_dir / "calls.jsonl").read_text().splitlines() if line.strip()]
+    from .run import read_rows
+
+    rows = read_rows(out_dir / "calls.jsonl")
     stats = []
     for s in setups:
         rs = [r for r in rows if r["setup"] == s]
@@ -200,11 +203,13 @@ def summarize_calls(out_dir: Path, setups: list[str]) -> None:
 
 
 def replay(a: argparse.Namespace) -> int:
-    from .run import RUNS, Ledger, append_row, now, spend_check
+    import fcntl
 
+    from .run import RUNS
+
+    manifest = None
     if a.resume:
         out_dir = Path(a.resume)
-        m = json.loads((out_dir / "manifest.json").read_text())
     else:
         if not a.source:
             raise SystemExit("--source or --resume is required")
@@ -215,34 +220,56 @@ def replay(a: argparse.Namespace) -> int:
         if age_h < MIN_SOURCE_AGE_H and not a.allow_recent_source:
             raise SystemExit(f"the source's newest answer is {age_h:.0f} h old; use answers at least "
                              f"{MIN_SOURCE_AGE_H} h old (or --allow-recent-source)")
-        out_dir = RUNS / f"search-latency-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-        m = {"setups": wanted or list(own), "own": own, "per_setup": a.per_setup, "sources": [str(s) for s in sources],
-             "source_age_h": round(age_h, 1), "max_results": hook.CONFIG["limits"]["results_per_search"],
-             "warm_up_query": hook.PROBE_QUERY,
-             "method": "one vendor call in flight; kept-open connection per host; setup left out; http_ms"}
+        out_dir = RUNS / f"search-latency-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
+        manifest = {"setups": wanted or list(own), "own": own, "per_setup": a.per_setup,
+                    "sources": [str(s) for s in sources], "source_age_h": round(age_h, 1),
+                    "max_results": hook.CONFIG["limits"]["results_per_search"], "warm_up_query": hook.PROBE_QUERY,
+                    "method": "one vendor call in flight; kept-open connection per host; setup left out; http_ms"}
+    if not a.yes:
+        return _replay(out_dir, manifest, send=False)
+    if not a.resume:
+        out_dir.mkdir(parents=True)
+    with (out_dir / ".replay.lease").open("a+") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"another process holds replay {out_dir}") from None
+        return _replay(out_dir, manifest, send=True)
+
+
+def _replay(out_dir: Path, manifest: dict | None, *, send: bool) -> int:
+    from .run import RUNS, Ledger, append_row, now, read_rows, repair, spend_check
+
+    manifest_path = out_dir / "manifest.json"
+    m = json.loads(manifest_path.read_text()) if manifest is None else manifest
     setups, own = m["setups"], m["own"]
     steps = plan(setups, m["per_setup"])
     calls_path = out_dir / "calls.jsonl"
-    done = set()
-    if calls_path.is_file():
-        done = {(r["setup"], r["step"]) for r in map(json.loads, filter(str.strip, calls_path.read_text().splitlines()))}
+    if send:
+        repair(calls_path)
+    done = {(r["setup"], r["step"]) for r in read_rows(calls_path)}
     todo = [st for st in steps if (st[1], st[0]) not in done]
+    pending = {s for _, s, _ in todo}
     price = {s: float(hook.price(s).get("list_usd") or 0) for s in setups}
-    estimate = sum(price[s] for _, s, _ in todo) + sum(price.values())
+    estimate = sum(price[s] for _, s, _ in todo) + sum(price[s] for s in setups if s in pending)
     print(f"{len(setups)} setups x {m['per_setup']} queries = {len(steps)} calls, {len(todo)} to do; list-price "
           f"estimate ${estimate:.2f}; source {m['source_age_h']} h old -> {out_dir}")
-    if not a.yes:
+    if not send:
         print("plan only; add --yes to send the calls")
+        return 0
+    if manifest is not None:
+        m["started"] = now()
+        manifest_path.write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
+    if not todo:
+        summarize_calls(out_dir, setups)
         return 0
     hook.load_environment()
     RUNS.mkdir(exist_ok=True)
     ledger = Ledger()
     spend_check(estimate, ledger)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not (out_dir / "manifest.json").is_file():
-        m["started"] = now()
-        (out_dir / "manifest.json").write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
     for s in setups:
+        if s not in pending:
+            continue
         job = f"{out_dir.name}|{s}|warm-up|{uuid.uuid4().hex[:8]}"
         if not ledger.hold(job, price[s]):
             print(f"budget: the warm-up would pass budget_usd ({ledger.line()})")
