@@ -1,10 +1,11 @@
 """Web-search backends: the HTTP call and hit shape for Parallel, Firecrawl, Exa, Linkup, Tavily, Brave (LLM Context),
-SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble and Keenable. `tools/*.yaml` names the setups and the
+SERP RapidAPI, SerpApi, You.com, TinyFish, Tako, Perplexity, Nimble and Keenable. `tools/*.yaml` names the setups and the
 modes each runs in."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -13,7 +14,7 @@ import uuid
 from collections.abc import Callable
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -70,6 +71,7 @@ TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 BRAVE_LLM_CONTEXT_URL = "https://api.search.brave.com/res/v1/llm/context"
 SERP_SEARCH_URL = "https://google-search74.p.rapidapi.com/"
 SERP_HOST = "google-search74.p.rapidapi.com"
+SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
 YOU_SEARCH_URL = "https://ydc-index.io/v1/search"
 YOU_CONTENTS_URL = "https://ydc-index.io/v1/contents"
 TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai"
@@ -906,6 +908,54 @@ def _first_env(*names: str) -> str:
     return ""
 
 
+class _SerpApiSearch:
+    name: str
+    engine: str
+    send_num = False
+    site_lift: SiteLift = False
+    last_meta: dict[str, Any] | None = None
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+        key = _first_env("SERPAPI_API_KEY")
+        if not key:
+            raise RuntimeError(f"SERPAPI_API_KEY is required for {self.name}")
+        sent, _ = site_request(self, query)
+        n = max(1, min(int(max_results), 1000))
+        params = {"engine": self.engine, "q": sent, "api_key": key}
+        if self.send_num:
+            params["num"] = n
+        payload, meta = vendor_call(self, "GET", SERPAPI_SEARCH_URL, headers={"Accept": "application/json"},
+                                    params=params, timeout=SEARCH_TIMEOUT_S)
+        status = (payload.get("search_metadata") or {}).get("status")
+        state = str((payload.get("search_information") or {}).get("organic_results_state") or "").lower()
+        error = str(payload.get("error") or "")
+        if status == "Success" and ("hasn't returned any results" in error.lower() or state == "fully empty"):
+            return []
+        if error or status == "Error":
+            meta["unbilled"] = True
+            meta["error_body"] = error[:800]
+            raise RuntimeError("SerpApi search failed")
+        return parse_serpapi_hits(payload, max_results=n)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        raise RuntimeError(f"{self.name} is SerpApi search-only; web_fetch is not wired")
+
+
+class SerpApiSearchIndex(_SerpApiSearch):
+    """SerpApi Search Index: `site:` stays in the query. Search only."""
+
+    name = "serpapi_search_index"
+    engine = "search_index"
+    send_num = True
+
+
+class SerpApiGoogleLight(_SerpApiSearch):
+    """SerpApi Google Light (limits the number of results shown, not the number requested)."""
+
+    name = "serpapi_google_light"
+    engine = "google_light"
+
+
 class YouSearch(IntentTool):
     """You.com Web Search + Contents.
 
@@ -1642,6 +1692,22 @@ def parse_serp_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> 
     return hits
 
 
+def parse_serpapi_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in payload.get("organic_results") or []:
+        if not isinstance(item, dict) or not item.get("link"):
+            continue
+        url = str(item["link"])
+        if url in seen:
+            continue
+        seen.add(url)
+        hits.append({"url": url, "title": str(item.get("title") or ""), "snippet": str(item.get("snippet") or "")})
+        if len(hits) >= max_results:
+            break
+    return hits
+
+
 def _you_hit_text(item: dict[str, Any]) -> str:
     contents = item.get("contents") if isinstance(item.get("contents"), dict) else {}
     highlights = (contents or {}).get("highlights")
@@ -1880,6 +1946,37 @@ def parse_tavily_extract(
 _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
 _CONNECT = threading.local()
+_REDACTED = "***REDACTED***"
+_API_KEY_IN_URL = re.compile(r"([?&]api_key=)[^&#\s'\"\\]+", re.IGNORECASE)
+
+
+def _redact_http_log(record: logging.LogRecord) -> bool:
+    message = record.getMessage()
+    clean = _API_KEY_IN_URL.sub(r"\g<1>" + _REDACTED, message)
+    if clean != message:
+        record.msg, record.args = clean, ()
+    return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(_redact_http_log)
+
+
+def _redact_value(value: Any, secret: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return secret.sub(_REDACTED, value)
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            value[i] = _redact_value(item, secret)
+    if isinstance(value, dict):
+        renamed = []
+        for key, item in value.items():
+            value[key] = _redact_value(item, secret)
+            clean = secret.sub(_REDACTED, key)
+            if clean != key:
+                renamed.append((key, clean))
+        for key, clean in renamed:
+            value[clean] = value.pop(key)
+    return value
 
 
 def connect_ms() -> float:
@@ -1942,6 +2039,14 @@ def vendor_request(
 ) -> tuple[Any, dict[str, Any]]:
     request = {"method": method, "url": url}
     session = session_for(url)
+    api_key = (params or {}).get("api_key")
+    secret = None
+    request_options = {}
+    if api_key:
+        forms = {api_key, quote(api_key, safe=""), quote_plus(api_key)}
+        secret = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
+        request_options["allow_redirects"] = False
+    transport_error = None
     connect_before = connect_ms()
     started = time.perf_counter()
     try:
@@ -1952,6 +2057,7 @@ def vendor_request(
             json=json_body,
             params=params,
             timeout=timeout,
+            **request_options,
         )
     except Exception as exc:  # noqa: BLE001
         reused = connect_ms() == connect_before
@@ -1966,9 +2072,14 @@ def vendor_request(
             "connection_dropped": reused and isinstance(exc, requests.ConnectionError)
             and not isinstance(exc, requests.Timeout),
         }
-        error = RuntimeError(f"{type(exc).__name__}: {exc}")
+        message = f"{type(exc).__name__}: {exc}"
+        error = RuntimeError(secret.sub(_REDACTED, message) if secret else message)
         setattr(error, "vendor_meta", meta)
-        raise error from exc
+        if not secret:
+            raise error from exc
+        transport_error = error
+    if transport_error is not None:
+        raise transport_error
     opened_ms = connect_ms() - connect_before
     http_ms = int((time.perf_counter() - started) * 1000 - opened_ms)
     decode_error = False
@@ -1985,15 +2096,19 @@ def vendor_request(
         "request": request,
         "response": {"headers": dict(response.headers)},
     }
-    if decode_error and response.ok:
+    if secret:
+        _redact_value(meta["response"]["headers"], secret)
+        payload = _redact_value(payload, secret)
+    ok = response.ok and (not secret or response.status_code < 300)
+    if decode_error and ok:
         error = ValueError("vendor returned a non-JSON response")
         setattr(error, "vendor_meta", meta)
         raise error
     if url == EXA_SEARCH_URL and isinstance(payload, dict) and isinstance(payload.get("notices"), list):
         meta["notices"] = payload["notices"]
-    if not response.ok:
+    if not ok:
         meta["error_body"] = str(payload)[:800]
-        error = requests.HTTPError(f"{response.status_code} for {url}", response=response)
+        error = requests.HTTPError(f"{response.status_code} for {url}", response=None if secret else response)
         setattr(error, "vendor_meta", meta)
         raise error
     return payload, meta
@@ -2107,6 +2222,8 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "brave_tokens_6100": BraveTokens,
     "serp": SerpSearch,
     "serp_en_us": SerpEnUs,
+    "serpapi_search_index": SerpApiSearchIndex,
+    "serpapi_google_light": SerpApiGoogleLight,
     "you_highlights": YouHighlights,
     "you_highlights_core": YouHighlightsCore,
     "you_highlights_core_documented": YouHighlightsCoreDocumented,

@@ -1,0 +1,18 @@
+tool: serpapi
+setups:
+  serpapi_search_index:
+    excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
+    mode: search_only
+    pricing:
+      list_usd: 0.015
+      basis: list
+      bills_empty: true
+      answer_usd: {expected: 0.075, max: 0.48, source: "no saved run, list_usd x 5 searches; SerpApi Developer plan", date: 2026-12-29}
+  serpapi_google_light:
+    excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
+    mode: search_only
+    pricing:
+      list_usd: 0.015
+      basis: list
+      bills_empty: true
+      answer_usd: {expected: 0.075, max: 0.48, source: "no saved run, list_usd x 5 searches; SerpApi Developer plan", date: 2026-12-29}
