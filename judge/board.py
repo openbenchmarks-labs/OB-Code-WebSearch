@@ -8,10 +8,11 @@ runs together and redraws within each group; a set run once gives the unweighted
 Each board (a mode) is compared on its own; a baseline is scored but never ranked. A ranked question is unfinished for
 a setup when none of its runs has a graded answer. A board's setups are compared on the ranked questions every compared
 setup finished; a setup with more than `unfinished_max` unfinished questions is left out of that set, scored on its own
-finished questions and not ranked. Setups are ordered by their plain mean (the pass rate over questions) and tiered by a
-paired bootstrap over the common questions on each question's share, with Holm correction down the leader ladder
-(`holm_tiers`): a setup shares its tier leader's tier unless the leader beats it, Holm-adjusted,
-at p < 0.05. Rank is the tier; a board names a first only when tier 1 has one setup.
+finished questions and not ranked. By default (`rank_by="mean"`), setups are ordered by their plain mean (the pass rate
+over questions) and tiered by a paired sign-flip permutation test over the common questions on each question's share,
+with Holm correction down the leader ladder (`holm_tiers`). With `rank_by="score"`, both ordering and `holm_tiers` use
+the group-weighted per-question values whose sum equals `score`. A setup shares its tier leader's tier unless the
+leader beats it, Holm-adjusted, at p < 0.05. Rank is the tier; a board names a first only when tier 1 has one setup.
 
 A set the block does not name (the public set) gets the plain board obkit published: a question passes when most of
 its runs pass, a pass rate over questions with a Wilson interval, and tiers by an exact sign test against each tier's
@@ -20,12 +21,17 @@ leader (`plain_board`).
 
 from __future__ import annotations
 
+import argparse
+import json
 import random
-from math import comb, sqrt
+from math import comb, fsum, sqrt
+from pathlib import Path
 from statistics import fmean
 
 Z95 = 1.959963984540054
 ALPHA = 0.05
+EXACT_SIGN_FLIP_MAX = 12
+RANK_BY_CHOICES = ("mean", "score")
 
 
 def wilson(passed: int, n: int) -> list[float]:
@@ -43,8 +49,11 @@ def _percentiles(draws: list[float]) -> list[float]:
 
 
 class Scoring:
-    def __init__(self, block: dict):
+    def __init__(self, block: dict, rank_by: str = "mean"):
+        if rank_by not in RANK_BY_CHOICES:
+            raise ValueError(f"rank_by must be one of {RANK_BY_CHOICES}, got {rank_by!r}")
         self.block = block
+        self.rank_by = rank_by
         self.apart = block["apart"]
         self.weights = block["groups"]["weights"]
         self.group_field = block["groups"]["field"]
@@ -63,13 +72,23 @@ class Scoring:
             raise ValueError(f"question {row['task_id']} has {self.group_field} {g!r}, which has no weight")
         return g
 
+    def _question_weights(self, common: list[str], groups: dict[str, str]) -> dict[str, float]:
+        counts = {g: sum(groups[q] == g for q in common) for g in self.weights}
+        if missing := [g for g in self.weights if counts[g] == 0]:
+            raise ValueError(f"group {missing} has no scored question, so the weighted score is undefined")
+        return {q: self.weights[groups[q]] / counts[groups[q]] for q in common}
+
     def board(self, set_name: str, rows: dict[str, dict], graded: dict[str, dict[str, list[bool]]],
-              board_of: dict[str, str], baselines: set[str]) -> dict:
+              board_of: dict[str, str], baselines: set[str], rank_by: str | None = None) -> dict:
         """Per setup its scores and rank, from `graded`: setup -> question -> verdicts of its graded runs."""
+        mode = self.rank_by if rank_by is None else rank_by
+        if mode not in RANK_BY_CHOICES:
+            raise ValueError(f"rank_by must be one of {RANK_BY_CHOICES}, got {mode!r}")
         ranked_q = sorted(q for q, row in rows.items() if not self.is_apart(row))
         apart_q = sorted(q for q, row in rows.items() if self.is_apart(row))
         groups = {q: self.group(rows[q]) for q in ranked_q}
         multi = any(self.repeats(set_name, rows[q]) > 1 for q in ranked_q)
+        planned_r = {q: self.repeats(set_name, rows[q]) for q in ranked_q}
         unfinished = {s: [q for q in ranked_q if not by_q.get(q)] for s, by_q in graded.items()}
         boards: dict[str, dict] = {}
         for name in sorted({board_of[s] for s in graded if s not in baselines}):
@@ -86,20 +105,35 @@ class Scoring:
                 raise ValueError(f"the {board_of[setup]} board has no ranked question every compared setup finished")
             items = {q: sum(by_q[q]) / len(by_q[q]) for q in on}
             apart_runs = [v for q in apart_q for v in by_q.get(q, [])]
+            partial = [q for q in ranked_q if 0 < len(by_q.get(q, [])) < planned_r[q]]
+            counts: dict[int, int] = {}
+            for q in ranked_q:
+                k = len(by_q.get(q, []))
+                counts[k] = counts.get(k, 0) + 1
             out[setup] = {
                 "board": None if setup in baselines else board_of[setup],
                 "ranked": compared,
                 "questions": len(on),
                 **self._scores(items, groups, multi),
                 "unfinished": unfinished[setup],
+                "partial_questions": partial,
+                "repeats_scored_dist": {str(k): counts[k] for k in sorted(counts)},
                 "apart": {"questions": len(apart_q), "passed": sum(apart_runs), "scored": len(apart_runs),
                           "rate": round(sum(apart_runs) / len(apart_runs), 4) if apart_runs else None,
                           "wilson": wilson(sum(apart_runs), len(apart_runs))},
             }
         order, summary = [], {}
         for name, b in boards.items():
-            ranked = sorted(b["compared"], key=lambda s: (-out[s]["mean"], s))
-            shares = {s: [sum(graded[s][q]) / len(graded[s][q]) for q in b["common"]] for s in ranked}
+            raw_mean = {s: fmean(sum(graded[s][q]) / len(graded[s][q]) for q in b["common"]) for s in b["compared"]}
+            if mode == "score":
+                q_weights = self._question_weights(b["common"], groups) if b["compared"] else {}
+                shares = {s: [q_weights[q] * (sum(graded[s][q]) / len(graded[s][q])) for q in b["common"]]
+                          for s in b["compared"]}
+                raw_score = {s: fsum(shares[s]) for s in b["compared"]}
+                ranked = sorted(b["compared"], key=lambda s: (-raw_score[s], -raw_mean[s], s))
+            else:
+                ranked = sorted(b["compared"], key=lambda s: (-raw_mean[s], s))
+                shares = {s: [sum(graded[s][q]) / len(graded[s][q]) for q in b["common"]] for s in ranked}
             tiers = holm_tiers(shares, ranked, int(self.bootstrap["draws"]), int(self.bootstrap["seed"]))
             for setup in ranked:
                 out[setup] |= {"tier": tiers[setup]["tier"], "rank": tiers[setup]["tier"], "tier_test": tiers[setup]}
@@ -149,34 +183,98 @@ class Scoring:
         }
 
 
+def _exact_binomial_two_sided(m: int, pos: int) -> float:
+    """Exact two-sided binomial sign test on m non-zero differences with `pos` positive."""
+    k_max = min(pos, m - pos)
+    tail = 2 * sum(comb(m, k) for k in range(k_max + 1))
+    den = 1 << m
+    if tail >= den:
+        return 1.0
+    if m < 1024:
+        return tail / den
+    # Scale numerator and denominator down by a shared bit shift to avoid float OverflowError.
+    shift = m - 1000
+    return (tail >> shift) / (den >> shift)
+
+
 def paired_p(a: list[float], b: list[float], draws: int, rng: random.Random) -> float:
-    """Two-sided paired bootstrap p-value for the mean of a - b, resampling questions."""
-    d = [x - y for x, y in zip(a, b)]
-    n, le, ge = len(d), 0, 0
+    """Two-sided paired sign-flip permutation p-value on non-zero differences d_i = a_i - b_i.
+
+    With 0 non-zero pairs or exact cancellation returns 1.0. When all non-zero |d_i| are equal
+    (e.g. binary single-repeat runs), uses the exact O(m) two-sided binomial sign test for any m.
+    Otherwise, for m <= EXACT_SIGN_FLIP_MAX enumerates all 2^m sign flips (using sign-symmetry
+    over 2^(m-1) flips with first sign fixed to +1), and for m > EXACT_SIGN_FLIP_MAX uses seeded
+    Monte Carlo sign-flip permutations with the Phipson-Smyth (k + 1) / (B + 1) floor.
+    """
+    if len(a) != len(b):
+        raise ValueError(f"paired_p requires equal-length inputs (got {len(a)} and {len(b)})")
+    d = [x - y for x, y in zip(a, b) if x != y]
+    m = len(d)
+    if m == 0:
+        return 1.0
+    obs = fsum(d)
+    scale = fsum(abs(x) for x in d)
+    if abs(obs) <= 1e-12 * scale:
+        return 1.0
+    first_abs = abs(d[0])
+    if all(abs(abs(x) - first_abs) <= 1e-12 * first_abs for x in d[1:]):
+        return _exact_binomial_two_sided(m, sum(x > 0 for x in d))
+    target = max(0.0, abs(obs) - 1e-12 * scale)
+    if m <= EXACT_SIGN_FLIP_MAX:
+        # Sign symmetry: flipping all signs leaves |total| unchanged, so fix d[0] to +d[0].
+        first = d[0]
+        rest = d[1:]
+        hits = 0
+
+        def _walk(idx: int, total: float) -> None:
+            nonlocal hits
+            if idx == len(rest):
+                if abs(total) >= target:
+                    hits += 1
+                return
+            val = rest[idx]
+            _walk(idx + 1, total + val)
+            _walk(idx + 1, total - val)
+
+        _walk(0, first)
+        return hits / (1 << (m - 1))
+    if draws < 1:
+        raise ValueError(f"draws must be >= 1 for Monte Carlo sign-flip test (got {draws})")
+    abs_d = [abs(x) for x in d]
+    lo_thresh = (scale - target) / 2.0
+    hi_thresh = (scale + target) / 2.0
+    hits = 0
     for _ in range(draws):
-        m = sum(d[rng.randrange(n)] for _ in range(n))
-        le += m <= 0
-        ge += m >= 0
-    return min(1.0, 2 * min(le, ge) / draws)
+        bits = rng.getrandbits(m)
+        neg = 0.0
+        for x in abs_d:
+            if bits & 1:
+                neg += x
+            bits >>= 1
+        if neg <= lo_thresh or neg >= hi_thresh:
+            hits += 1
+    return (hits + 1) / (draws + 1)
 
 
 def holm_tiers(shares: dict[str, list[float]], order: list[str], draws: int, seed: int) -> dict[str, dict]:
     """Leader ladder with Holm step-down: the tier leader is tested against every setup left; sorted by p, the i-th
-    smallest needs p * (m - i) < ALPHA (i from 0) to leave the tier, and the first that fails keeps itself and every
-    larger p in the tier. Setups that left start the next tier under the best of them."""
+    smallest needs monotone-adjusted p * (m - i) < ALPHA (i from 0) to leave the tier, and the first that fails keeps
+    itself and every larger p in the tier. Setups that left start the next tier under the best of them."""
     rng, out, left, tier = random.Random(seed), {}, list(order), 0
     while left:
         tier += 1
         leader, others = left[0], left[1:]
         out[leader] = {"tier": tier, "leader": leader, "p_vs_leader": None}
         tests = sorted((paired_p(shares[leader], shares[s], draws, rng), s) for s in others)
-        tied, stop = set(), False
+        tied, stop, prev_adj = set(), False, 0.0
         for i, (p, s) in enumerate(tests):
-            if stop or p * (len(tests) - i) >= ALPHA:
+            adj = min(1.0, max(prev_adj, p * (len(tests) - i)))
+            prev_adj = adj
+            if stop or adj >= ALPHA:
                 stop = True
                 tied.add(s)
             out[s] = {"tier": tier if s in tied else None, "leader": leader, "p_vs_leader": round(p, 4),
-                      "holm_p": round(min(1.0, p * (len(tests) - i)), 4)}
+                      "holm_p": round(adj, 4)}
         left = [s for s in others if s not in tied]
     return out
 
@@ -217,3 +315,43 @@ def plain_board(graded: dict[str, dict[str, list[bool]]], board_of: dict[str, st
             out[setup]["vs_next"] = {"setup": order[i + 1], **sign_test(items[setup], items[order[i + 1]])}
     ranked = [s for s in order if s not in baselines]
     return {"setups": out, "order": order, "interval": "wilson", "first": ranked[0] if ranked else None}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Re-score a saved run folder offline under `--rank-by mean|score`."""
+    p = argparse.ArgumentParser(description="Re-score a saved run folder with Scoring.board().")
+    p.add_argument("run_dir", help="run folder containing run.json, board.json, and judged/1.jsonl")
+    p.add_argument("--questions", required=True, help="JSONL question file matching the run")
+    p.add_argument("--rank-by", default="mean", choices=RANK_BY_CHOICES,
+                   help="ordering and paired sign-flip metric (default: mean)")
+    p.add_argument("--out", help="optional path to write the re-scored board JSON")
+    a = p.parse_args(argv)
+    run_dir = Path(a.run_dir)
+    meta = json.loads((run_dir / "run.json").read_text())
+    existing = json.loads((run_dir / "board.json").read_text())
+    if "scoring" not in existing:
+        raise SystemExit(f"{run_dir / 'board.json'} has no 'scoring' block (plain public board)")
+    block = {k: v for k, v in existing["scoring"].items()
+             if k in ("sets", "apart", "groups", "bootstrap", "attempts", "unfinished_max", "halt_after")}
+    rows = {r["task_id"]: r for r in map(json.loads, filter(str.strip, Path(a.questions).read_text().splitlines()))}
+    graded: dict[str, dict[str, list[bool]]] = {arm: {} for arm in meta["setups"]}
+    for j in map(json.loads, filter(str.strip, (run_dir / "judged" / "1.jsonl").read_text().splitlines())):
+        if j["setup"] in graded and j["passed"] is not None:
+            graded[j["setup"]].setdefault(j["question"], []).append(j["passed"])
+    board_of = {arm: info["variant"] for arm, info in meta["setups"].items()}
+    baselines = {arm for arm, info in meta["setups"].items() if info["baseline"]}
+    sb = Scoring(block, rank_by=a.rank_by).board(meta["set"], rows, graded, board_of, baselines)
+    if a.out:
+        Path(a.out).write_text(json.dumps(sb, indent=1) + "\n")
+    print(f"rank_by={a.rank_by}")
+    for arm in sb["order"]:
+        e = sb["setups"][arm]
+        print(f"{arm:34s} {e['board'] or 'baseline':18s} tier {e['rank'] or '-':>2} "
+              f"mean {e['mean'] if e['mean'] is not None else '-'} "
+              f"score {e['score'] if e['score'] is not None else '-'} "
+              f"partial {len(e['partial_questions'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
