@@ -1,5 +1,5 @@
 """Web-search backends: the HTTP call and hit shape for Parallel, Firecrawl, Exa, Linkup, Tavily, Brave (LLM Context),
-SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble and Keenable. `tools/*.yaml` names the setups and the
+SERP RapidAPI, You.com, TinyFish, Tako, Perplexity, Nimble, Keenable and Jevlin. `tools/*.yaml` names the setups and the
 modes each runs in."""
 
 from __future__ import annotations
@@ -78,6 +78,7 @@ TINYFISH_FETCH_TIMEOUT_S = 150
 TAKO_SEARCH_URL = "https://tako.com/api/v3/search"
 PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search"
 KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+JEVLIN_BASE_URL = "https://api.jevlin.ai"   # the JEVLIN_BASE_URL variable names another deployment
 # Failures that stop the attempt without a score, so the answer is asked again (up to the scoring block's `attempts`):
 # ours (a local error, our network, our key or account, a redirect, a 429 from our key's rate limit or our concurrency)
 # and an outage at the vendor (VENDOR_FAULTS).
@@ -1343,6 +1344,78 @@ class KeenableProSnippet4000(KeenableSearch):
     snippet_max_length = 4000
 
 
+class JevlinFastEconomy(IntentTool):
+    """Jevlin search, `POST /v1/search`, fast tier under a named preset (`fast_set`), search-only.
+
+    One call asks the preset's indexes (`economy`: Serper and Parallel fast; `standard`: Exa lite, Serper and Parallel
+    fast; docs.jevlin.ai/concepts/providers-and-tiers) and returns one merged list: one entry per page, with that
+    page's excerpt. The model writes `query` and `objective` in the wording of Jevlin's hosted MCP `search` tool
+    (mcp.jevlin.ai, read 24 Dec 2026); the tool's other fields (tier, preset, result counts, cache, domain filter,
+    session ids) are options the board fixes. `view: merged` asks for the merged list, `merged_limit` holds it to the
+    board's result count, and `cache: refresh` makes every call a live fan-out, so nothing is served from Jevlin's
+    response cache. `domain_filter` takes bare hostnames (docs.jevlin.ai/use/request-options), so a model-written
+    `site:` host moves there and its path is dropped.
+    """
+
+    name = "jevlin_fast_economy"
+    fast_set = "economy"
+    site_lift: SiteLift = True
+    query_description = "The search query. Required; at most 4096 characters."
+    intent_field = "objective"
+    intent_description = ("What you are trying to find out, in your own words. Forwarded to engines that take one; "
+                          "never used to rank.")
+    last_meta: dict[str, Any] | None = None
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS, objective: str = "") -> list[dict[str, str]]:
+        key = os.environ.get("JEVLIN_API_KEY")
+        if not key:
+            raise RuntimeError(f"JEVLIN_API_KEY is required for {self.name}")
+        sent, hosts = site_request(self, query)
+        body: dict[str, Any] = {"query": sent, "tier": "fast", "fast_set": self.fast_set, "view": "merged",
+                                "max_results": max_results, "merged_limit": max_results, "cache": "refresh"}
+        if objective.strip():
+            body["objective"] = objective.strip()
+        if hosts:
+            body["domain_filter"] = hosts[:16]
+        payload, _ = vendor_call(
+            self,
+            "POST",
+            (os.environ.get("JEVLIN_BASE_URL", "").strip().rstrip("/") or JEVLIN_BASE_URL) + "/v1/search",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json_body=body,
+            timeout=SEARCH_TIMEOUT_S,
+        )
+        return parse_jevlin_hits(payload, max_results=max_results)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        del url, objective
+        raise RuntimeError(f"{self.name} is search-only; web_fetch is not wired")
+
+
+class JevlinFastStandard(JevlinFastEconomy):
+    """Settings arm: the `standard` preset, which adds Exa lite to the two `economy` indexes."""
+
+    name = "jevlin_fast_standard"
+    fast_set = "standard"
+
+
+def parse_jevlin_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+    """`merged[]`, best first: `url`, `title` and `excerpt`, the text Jevlin's reference tells an agent to read."""
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in (payload.get("merged") if isinstance(payload, dict) else None) or []:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        url = str(item["url"])
+        if url in seen:
+            continue
+        seen.add(url)
+        hits.append({"url": url, "title": str(item.get("title") or ""), "snippet": str(item.get("excerpt") or "")})
+        if len(hits) >= max_results:
+            break
+    return hits
+
+
 def parse_parallel_hits(payload: Any, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
     hits: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -2123,6 +2196,8 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "keenable_pro": KeenableSearch,
     "keenable_realtime": KeenableRealtime,
     "keenable_pro_snippet4000": KeenableProSnippet4000,
+    "jevlin_fast_economy": JevlinFastEconomy,
+    "jevlin_fast_standard": JevlinFastStandard,
 }
 
 

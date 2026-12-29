@@ -1,0 +1,20 @@
+tool: jevlin
+setups:
+  jevlin_fast_economy:
+    mode: search_only
+    pricing:
+      list_usd: 0.0013
+      basis: list
+      bills_empty: true
+      source: https://docs.jevlin.ai/use/pricing (fast tier, economy preset)
+      date: 2026-12-24
+      answer_usd: {expected: 0.0065, max: 0.0416, source: "no saved run, list_usd x 5 searches; max is list_usd x 32 turns", date: 2026-12-24}
+  jevlin_fast_standard:
+    mode: search_only
+    pricing:
+      list_usd: 0.0053
+      basis: list
+      bills_empty: true
+      source: https://docs.jevlin.ai/use/pricing (fast tier, standard preset)
+      date: 2026-12-24
+      answer_usd: {expected: 0.0265, max: 0.1696, source: "no saved run, list_usd x 5 searches; max is list_usd x 32 turns", date: 2026-12-24}
