@@ -199,81 +199,216 @@ def summarize_calls(out_dir: Path, setups: list[str]) -> None:
     print("\n".join(lines))
 
 
+
+
 def replay(a: argparse.Namespace) -> int:
-    from .run import RUNS, Ledger, append_row, now, spend_check
+    import fcntl
+
+    from .run import RUNS, Ledger, append_row, now, repair, read_rows, spend_check
 
     if a.resume:
         out_dir = Path(a.resume)
-        m = json.loads((out_dir / "manifest.json").read_text())
+        if not out_dir.is_dir():
+            raise SystemExit(f"replay folder does not exist: {out_dir}")
+        m = None
     else:
         if not a.source:
             raise SystemExit("--source or --resume is required")
+
         sources = [Path(s) for s in a.source.split(",") if s]
         wanted = [s for s in a.setups.split(",") if s] or None
         own, newest = load_own(sources, wanted, a.per_setup)
-        age_h = (datetime.now(UTC) - datetime.fromisoformat(newest)).total_seconds() / 3600
-        if age_h < MIN_SOURCE_AGE_H and not a.allow_recent_source:
-            raise SystemExit(f"the source's newest answer is {age_h:.0f} h old; use answers at least "
-                             f"{MIN_SOURCE_AGE_H} h old (or --allow-recent-source)")
-        out_dir = RUNS / f"search-latency-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-        m = {"setups": wanted or list(own), "own": own, "per_setup": a.per_setup, "sources": [str(s) for s in sources],
-             "source_age_h": round(age_h, 1), "max_results": hook.CONFIG["limits"]["results_per_search"],
-             "warm_up_query": hook.PROBE_QUERY,
-             "method": "one vendor call in flight; kept-open connection per host; setup left out; http_ms"}
-    setups, own = m["setups"], m["own"]
-    steps = plan(setups, m["per_setup"])
-    calls_path = out_dir / "calls.jsonl"
-    done = set()
-    if calls_path.is_file():
-        done = {(r["setup"], r["step"]) for r in map(json.loads, filter(str.strip, calls_path.read_text().splitlines()))}
-    todo = [st for st in steps if (st[1], st[0]) not in done]
-    price = {s: float(hook.price(s).get("list_usd") or 0) for s in setups}
-    estimate = sum(price[s] for _, s, _ in todo) + sum(price.values())
-    print(f"{len(setups)} setups x {m['per_setup']} queries = {len(steps)} calls, {len(todo)} to do; list-price "
-          f"estimate ${estimate:.2f}; source {m['source_age_h']} h old -> {out_dir}")
-    if not a.yes:
-        print("plan only; add --yes to send the calls")
-        return 0
-    hook.load_environment()
-    RUNS.mkdir(exist_ok=True)
-    ledger = Ledger()
-    spend_check(estimate, ledger)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not (out_dir / "manifest.json").is_file():
-        m["started"] = now()
-        (out_dir / "manifest.json").write_text(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
-    for s in setups:
-        job = f"{out_dir.name}|{s}|warm-up|{uuid.uuid4().hex[:8]}"
-        if not ledger.hold(job, price[s]):
-            print(f"budget: the warm-up would pass budget_usd ({ledger.line()})")
-            return 2
-        try:
-            vendors.get_backend(s).search(hook.PROBE_QUERY, max_results=1)
-            cost = price[s]
-        except Exception as exc:  # noqa: BLE001 - a failed warm-up only leaves the first call to open the connection
-            print(f"warm-up {s}: {type(exc).__name__}: {exc}"[:300])
-            cost = 0.0
-        ledger.settle(job, price[s], cost)
-    for n, (step, s, qi) in enumerate(todo, 1):
-        job = f"{out_dir.name}|{s}|{step}|{uuid.uuid4().hex[:8]}"
-        if not ledger.hold(job, price[s]):
-            print(f"budget: the next call would pass budget_usd ({ledger.line()}); run again with --resume")
-            summarize_calls(out_dir, setups)
-            return 2
-        # a new backend per call, as each answer gets its own (a Parallel tool lane keeps one session per question);
-        # the connection to the host stays open across them
-        row = {"step": step, "setup": s, "query_index": qi, "query": own[s][qi], "sent_at": now(),
-               **timed_call(vendors.get_backend(s), own[s][qi])}
-        billed = (row["sent"] and row["status"] == "ok" and not row["unbilled"]
-                  and (row["n_hits"] or hook.price(s).get("bills_empty")))
-        row["cost_usd"] = price[s] if billed else 0.0
-        ledger.settle(job, price[s], row["cost_usd"])
-        append_row(calls_path, row)
-        if n % 100 == 0 or n == len(todo):
-            print(f"  [{n}/{len(todo)}] {s} {row['status']} {row['latency_ms']} ms", flush=True)
-    summarize_calls(out_dir, setups)
-    return 0
 
+        age_h = (
+            datetime.now(UTC) - datetime.fromisoformat(newest)
+        ).total_seconds() / 3600
+
+        if age_h < MIN_SOURCE_AGE_H and not a.allow_recent_source:
+            raise SystemExit(
+                f"the source's newest answer is {age_h:.0f} h old; "
+                f"use answers at least {MIN_SOURCE_AGE_H} h old "
+                "(or --allow-recent-source)"
+            )
+
+        out_dir = RUNS / (
+           f"search-latency-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        )
+
+        m = {
+            "setups": wanted or list(own),
+            "own": own,
+            "per_setup": a.per_setup,
+            "sources": [str(s) for s in sources],
+            "source_age_h": round(age_h, 1),
+            "max_results": hook.CONFIG["limits"]["results_per_search"],
+            "warm_up_query": hook.PROBE_QUERY,
+            "method": (
+                "one vendor call in flight; kept-open connection per host; "
+                "setup left out; http_ms"
+            ),
+        }
+
+    RUNS.mkdir(exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    lease_path = out_dir.parent / f".{out_dir.name}.lease"
+
+    with lease_path.open("a+") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"another process holds {out_dir}") from None
+
+        # Read the manifest only after acquiring the lease.
+        manifest_path = out_dir / "manifest.json"
+
+        if a.resume:
+            if not manifest_path.is_file():
+                raise SystemExit(f"missing replay manifest: {manifest_path}")
+            m = json.loads(manifest_path.read_text())
+
+        setups, own = m["setups"], m["own"]
+        steps = plan(setups, m["per_setup"])
+
+        calls_path = out_dir / "calls.jsonl"
+        warmups_path = out_dir / "warmups.jsonl"
+
+        # Repair interrupted final records before appending.
+        if a.yes:
+            repair(calls_path)
+            repair(warmups_path)
+
+        done = {
+            (r["setup"], r["step"])
+            for r in read_rows(calls_path)
+        }
+        todo = [
+            st for st in steps
+            if (st[1], st[0]) not in done
+        ]
+
+        warmed = {
+            r["setup"] for r in read_rows(warmups_path)
+        }
+        pending_warmups = [
+            s for s in setups if s not in warmed
+        ]
+
+        price = {
+            s: float(hook.price(s).get("list_usd") or 0)
+            for s in setups
+        }
+
+        estimate = (
+            sum(price[s] for _, s, _ in todo)
+            + sum(price[s] for s in pending_warmups)
+        )
+
+        print(
+            f"{len(setups)} setups x {m['per_setup']} queries = "
+            f"{len(steps)} calls, {len(todo)} to do; "
+            f"{len(pending_warmups)} warm-ups remaining; "
+            f"list-price estimate ${estimate:.2f}; "
+            f"source {m['source_age_h']} h old -> {out_dir}"
+        )
+
+        if not a.yes:
+            print("plan only; add --yes to send the calls")
+            return 0
+
+        hook.load_environment()
+
+        ledger = Ledger()
+        spend_check(estimate, ledger)
+
+        # Persist the manifest before sending any paid calls.
+        if not manifest_path.is_file():
+            m["started"] = now()
+            manifest_path.write_text(
+                json.dumps(m, indent=1, ensure_ascii=False) + "\n"
+            )
+
+        # One recorded warm-up per setup per replay.
+        for s in pending_warmups:
+            job = (
+                f"{out_dir.name}|{s}|warm-up|"
+                f"{uuid.uuid4().hex[:8]}"
+            )
+
+            if not ledger.hold(job, price[s]):
+                print(
+                    f"budget: the warm-up would pass budget_usd "
+                    f"({ledger.line()})"
+                )
+                return 2
+
+            try:
+                vendors.get_backend(s).search(
+                    hook.PROBE_QUERY,
+                    max_results=1,
+                )
+                cost = price[s]
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"warm-up {s}: {type(exc).__name__}: {exc}"[:300]
+                )
+                cost = 0.0
+
+            ledger.settle(job, price[s], cost)
+
+            append_row(
+                warmups_path,
+                {"setup": s, "finished_at": now()},
+            )
+
+        # Send only unfinished replay steps.
+        for n, (step, s, qi) in enumerate(todo, 1):
+            job = (
+                f"{out_dir.name}|{s}|{step}|"
+                f"{uuid.uuid4().hex[:8]}"
+            )
+
+            if not ledger.hold(job, price[s]):
+                print(
+                    f"budget: the next call would pass budget_usd "
+                    f"({ledger.line()}); run again with --resume"
+                )
+                summarize_calls(out_dir, setups)
+                return 2
+
+            row = {
+                "step": step,
+                "setup": s,
+                "query_index": qi,
+                "query": own[s][qi],
+                "sent_at": now(),
+                **timed_call(vendors.get_backend(s), own[s][qi]),
+            }
+
+            billed = (
+                row["sent"]
+                and row["status"] == "ok"
+                and not row["unbilled"]
+                and (
+                    row["n_hits"]
+                    or hook.price(s).get("bills_empty")
+                )
+            )
+
+            row["cost_usd"] = price[s] if billed else 0.0
+
+            ledger.settle(job, price[s], row["cost_usd"])
+            append_row(calls_path, row)
+
+            if n % 100 == 0 or n == len(todo):
+                print(
+                    f"  [{n}/{len(todo)}] {s} "
+                    f"{row['status']} {row['latency_ms']} ms",
+                    flush=True,
+                )
+
+        summarize_calls(out_dir, setups)
+        return 0
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
